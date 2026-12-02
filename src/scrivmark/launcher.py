@@ -157,6 +157,23 @@ def _wsl_win_dir(var: str) -> tuple[str, Path] | None:
     return win, Path(w.stdout.strip())
 
 
+def _wsl_win_special(folder: str) -> tuple[str, Path] | None:
+    """Resolve a Windows Known Folder (e.g. 'Desktop', 'Programs') via PowerShell,
+    handling OneDrive-redirected Desktop folders on enterprise Windows."""
+    ps = Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+    if not ps.exists():
+        return None
+    p = subprocess.run([str(ps), "-NoProfile", "-Command", f"[Environment]::GetFolderPath('{folder}')"],
+                       capture_output=True, text=True)
+    win = p.stdout.strip()
+    if p.returncode != 0 or not win:
+        return None
+    w = subprocess.run(["wslpath", "-u", win], capture_output=True, text=True)
+    if w.returncode != 0:
+        return None
+    return win, Path(w.stdout.strip())
+
+
 def _wsl_vbs_script(distro: str, port: int, python_exe: str | None = None) -> str:
     py = python_exe or sys.executable
     cmd = f'wsl.exe -d {distro} -- "{py}" -m scrivmark hub --ensure --port {port}'
@@ -173,9 +190,14 @@ def _install_desktop(kind: str, port: int) -> dict:
     if kind == "wsl":
         distro = os.environ.get("WSL_DISTRO_NAME") or "Ubuntu"
         local_app = _wsl_win_dir("LOCALAPPDATA")
-        profile = _wsl_win_dir("USERPROFILE")
-        roaming = _wsl_win_dir("APPDATA")
-        if not (local_app and profile):
+        desktop = _wsl_win_special("Desktop") or (
+            (f"{p[0]}\\Desktop", p[1] / "Desktop") if (p := _wsl_win_dir("USERPROFILE")) else None
+        )
+        programs = _wsl_win_special("Programs") or (
+            (f"{r[0]}\\Microsoft\\Windows\\Start Menu\\Programs", r[1] / "Microsoft/Windows/Start Menu/Programs")
+            if (r := _wsl_win_dir("APPDATA")) else None
+        )
+        if not (local_app and (desktop or programs)):
             return {"kind": "windows-wsl", "installed": False, "note": "Could not locate Windows profile directories."}
         win_local, u_local = local_app
         vbs_dir = u_local / "scrivmark"
@@ -184,9 +206,11 @@ def _install_desktop(kind: str, port: int) -> dict:
         vbs_path.write_text(_wsl_vbs_script(distro, port, py), encoding="utf-8")
         win_vbs = f"{win_local}\\scrivmark\\launch-scrivmark.vbs"
 
-        targets = [f"{profile[0]}\\Desktop\\Scrivmark.lnk"]
-        if roaming:
-            targets.append(f"{roaming[0]}\\Microsoft\\Windows\\Start Menu\\Programs\\Scrivmark.lnk")
+        targets = []
+        if desktop:
+            targets.append(f"{desktop[0]}\\Scrivmark.lnk")
+        if programs:
+            targets.append(f"{programs[0]}\\Scrivmark.lnk")
         ps = Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
         created: list[str] = []
         errors: list[str] = []
@@ -261,16 +285,12 @@ def _uninstall_desktop(kind: str) -> dict:
             if vbs.exists():
                 vbs.unlink()
                 removed.append(str(vbs))
-        if profile := _wsl_win_dir("USERPROFILE"):
-            lnk = profile[1] / "Desktop" / "Scrivmark.lnk"
-            if lnk.exists():
-                lnk.unlink()
-                removed.append(str(lnk))
-        if roaming := _wsl_win_dir("APPDATA"):
-            lnk = roaming[1] / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Scrivmark.lnk"
-            if lnk.exists():
-                lnk.unlink()
-                removed.append(str(lnk))
+        for folder in ("Desktop", "Programs"):
+            if target := _wsl_win_special(folder):
+                lnk = target[1] / "Scrivmark.lnk"
+                if lnk.exists():
+                    lnk.unlink()
+                    removed.append(str(lnk))
     elif kind == "macos":
         app = Path.home() / "Applications" / "Scrivmark.app"
         if app.exists():
