@@ -10,25 +10,23 @@ round from the browser — no terminal commands needed after starting `scrivmark
 serve`. If you are working with Claude Code, Codex or Gemini, it can run any of
 the CLI equivalents for you too.
 
-## 0. Say who you are (once)
+## 0. Open Scrivmark (no terminal needed once installed)
 
-Your comments and edits are signed with your initials, and each review opens
-with one line saying how it was done. Set both once:
+If you ran `scrivmark launcher install`, just click the **Scrivmark** desktop
+shortcut (or open `http://localhost:8765`), set your name once at the top of
+the **Manuscripts** home screen, and click **Practice tutorial**.
+
+Prefer the terminal? Set your identity once and launch the viewer in this folder:
 
 ```bash
 scrivmark whoami --name "Your Name" --statement "Reviewed by Your Name working with Claude."
+scrivmark serve
 ```
 
 ## 1. Review it (about 3 minutes)
 
-Start the viewer in this folder (or start a round from the CLI with `scrivmark start`):
-
-```bash
-scrivmark serve
-```
-
 Open `http://localhost:8765` in your browser, or in the browser pane beside
-your Claude, Codex or Gemini chat. Click the round pill at top-left (or press
+your Claude, Codex or Gemini chat. Click the rounded pill at top-left (or press
 `r`) and click **Start review round** — or run `scrivmark start` beforehand.
 
 Now, in the viewer:

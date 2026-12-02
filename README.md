@@ -1,311 +1,272 @@
 # scrivmark
 
 > **Status:** beta, developed in the open and used on real manuscripts. Try
-> the tutorial first, and please report rough edges. [CHANGELOG.md](CHANGELOG.md)
-> says what each release changed.
+> the built-in 5-minute tutorial first, and please report rough edges.
+> [CHANGELOG.md](CHANGELOG.md) records each release.
 
-**Track changes and comments for manuscripts written in Markdown, Quarto or
-LaTeX, without Word.**
+**Track changes, margin comments, and document comparison for Markdown, Quarto,
+and LaTeX manuscripts in git — without converting to Word.**
 
-You write your paper in plain text, in a git repository, next to its code and
-data. scrivmark adds the part that has always sent people back to Word: a
-supervisor or co-author reads the paper as nicely rendered prose, edits it and
-leaves comments in the margin, and the author goes through each change and
-comment and accepts, rejects or replies. Nothing is converted to Word and back:
-every edit is made to the source, and the whole exchange is kept in the
-repository.
+Keep your paper in plain text beside its code and data. **scrivmark** gives
+supervisors, co-authors, and AI collaborators the Word "Review" experience
+directly over your source files: rendered prose with citations, figures, tables,
+and equations; inline redline you can accept, reject, or undo one by one or in
+bulk; margin comment threads; offline-file comparison and import; and a full
+round-lifecycle manager right in the browser. Every edit touches the real
+source, and the complete review history is preserved in git.
 
 ![The scrivmark viewer: a rendered manuscript with tracked changes, comments, and drafts from two AI agents in the margin](docs/img/viewer.png)
 
-## What it does
+---
 
-**For the reviewer**
+## Start in 60 seconds
 
-- **Read the paper as a paper.** Citations, the reference list, figures,
-  tables, equations, footnotes and cross-references are rendered in a viewer
-  that runs on your own machine. Click a figure to zoom it.
-- **Edit in place.** Press ✎ beside any paragraph to edit its source; the
-  change shows as a tracked change straight away.
-- **Comment on a selection.** Select some text and press **Comment**. Comments
-  sit in the margin, anchored to their passage, and follow it as the text is
-  edited. You can edit or delete your own comments until you hand the review back.
-- **Ask your AI collaborator.** Select text and press **Ask agent**, or tell
-  Claude, Codex or Gemini "look at my selection". Answers appear on a card in
-  the margin, and an answer can become a comment, or its proposed wording a
-  tracked edit, with one click.
-- **Keep or drop agent drafts.** An agent can do a first critical read and
-  leave lavender draft comments and edits, each marked with which agent wrote
-  it. Keep, edit or drop each one, or approve/drop ready drafts in bulk.
-- **Accept, reject and undo live edits.** Work through tracked changes one by
-  one (with optional *Move to next*) or in bulk while reviewing, as well as in
-  author mode. Edit any unseen comment's text or commenter attribution on the
-  fly.
-
-**For the author**
-
-- **Accept or reject each change**, one by one or in bulk, by clicking it or
-  from the keyboard, and undo any decision if you change your mind. Rejecting
-  restores the original text, and refuses rather than guesses if the text
-  around it has moved.
-- **Reply to and resolve comments**, and edit the text freely: your own edits
-  need no decision. Give a reason with a decision if you like.
-- **Close the round** when every change is decided and every comment settled,
-  or **hand it back** for the reviewer to sign off. scrivmark merges the review
-  and keeps the full record.
-
-**For both**
-
-- **Word-style Markup view & filters.** Switch in-tab between *All markup*,
-  *Simple markup* (clean text with left-margin change bars + comments), *No
-  markup* (clean prose), and *Original* (the manuscript before the round
-  began). Press **§** (<kbd>o</kbd>) to jump by section or file and toggle
-  resolved comments or source notes. A synced second-tab **Reading view**
-  (`/read`) is also available from `?`.
-- **Zero-terminal round manager.** Click the round pill at top-left (or press
-  <kbd>r</kbd>) to start a new round, open or switch rounds, switch persona,
-  preview preflight checks, return/open PRs, respond for sign-off, close &
-  merge, abandon, or fetch from origin — all without leaving the browser.
-- **Compare Documents & offline import.** Click **Compare** (<kbd>c</kbd>) or
-  run `scrivmark compare` / `scrivmark import` to compare any two git versions
-  as a redline, or drag-and-drop an offline-edited `.md`/`.qmd`/`.tex` file to
-  preview its redline and import it into a review round as live tracked
-  changes.
-- **Items** (or press <kbd>q</kbd>) lists everything in the round by section,
-  with filters for changes, comments, drafts and asks. It says whether the
-  round is ready to hand on and what still stands in the way, and offers a
-  summary of the round to download. <kbd>j</kbd> and <kbd>k</kbd> step
-  through whatever is still open.
-- **Nothing you write is lost.** Half-written comments, replies and edits are
-  kept in your browser and come back if the page reloads.
-- **Live.** When an agent (or anyone else working in the repository) changes
-  the text or the review, the page updates, keeping your place.
-
-| Items, filtered by type and grouped by section | Reading view, in its own tab |
-|---|---|
-| ![The Items panel beside the review](docs/img/items.png) | ![The reading view: the same manuscript with every edit applied and nothing marked](docs/img/reading-view.png) |
-
-**For your AI collaborator.** scrivmark has a command line made for agents,
-with machine-readable output, and an agent guide that Claude Code, Codex and
-Gemini (Antigravity) read. An agent can draft a whole review in one batch (checking it first with
-a dry run that shows each edit in its sentence), answer your asks, summarise a
-returned review, make the edits you ask for, and draft replies for you to
-approve. Everything an agent drafts is recorded as drafted by that agent, so
-the record says who wrote what.
-
-**The record.** A review round is a git branch. When it is handed back, every
-difference is frozen into a numbered list of changes, and every decision,
-comment and reply is kept in `reviews/<round>.json` when the round is merged.
-`scrivmark export` turns a round into a readable summary (Markdown, or a
-self-contained web page) to keep or share with someone who doesn't use
-scrivmark.
-
-## Quick start
-
-You need `git`, `pandoc` (3.1 or later; 3.7 or later for LaTeX) and
-[`uv`](https://docs.astral.sh/uv/), on Linux, macOS, or Windows through WSL.
+You need `git`, `pandoc` (3.1 or later; 3.7 or later for LaTeX), and
+[`uv`](https://docs.astral.sh/uv/) on macOS, Linux, or Windows (via WSL2).
 
 ```bash
 uv tool install git+https://github.com/BWBrook/scrivmark
-scrivmark tutorial
+scrivmark launcher install
 ```
 
-The tutorial creates a one-page practice manuscript with a few problems to
-fix. Follow [its walk-through](src/scrivmark/tutorial/TUTORIAL.md): you review
-it, then respond as its author, in about five minutes.
+That's the last terminal command you need for day-to-day reviewing:
 
-To let Claude Code, Codex or Gemini help, install the agent guide once:
+1. **Open Scrivmark** from the Desktop / Start Menu shortcut (Windows WSL),
+   `~/Applications/Scrivmark.app` (macOS), or simply bookmark
+   **`http://localhost:8765`**.
+2. **Set your name once** at the top of the **Manuscripts** home screen (or run
+   `scrivmark whoami`).
+3. **Click _Practice tutorial_** to try the 5-minute wombat manuscript, or click
+   **_Open folder…_** to pick any git repository (scrivmark detects its
+   manuscript files and writes `scrivmark.toml` for you).
 
-```bash
-scrivmark skill --install
-```
+> **Using Claude Code, Codex, or Gemini?** Run `scrivmark skill --install` once
+> so your agents know the scrivmark CLI (`~/.claude`, `~/.codex`, and
+> `~/.gemini/config`). Run `scrivmark doctor` anytime to check your setup and
+> check for newer releases.
 
-`scrivmark doctor` checks your setup and says when a newer version is out.
+---
 
-## A review round
+## How a review round works (in the browser)
 
-| Who | Command | What happens |
-|---|---|---|
-| Either | `scrivmark init` | In the manuscript's repository, once: finds the sources in reading order (from makedoc settings, LaTeX documents, or the files you name), the bibliography and the citation style, and writes a small `scrivmark.toml`, which `start` commits on the round branch (so the author's branch gets it only with the round). |
-| Reviewer | `scrivmark start` | Opens a review round on its own branch. `scrivmark abandon` gives one up before it is returned. |
-| Reviewer | `scrivmark serve` | Starts the viewer and prints its address: read, edit, comment, ask. `scrivmark stop` stops it. |
-| Reviewer | `scrivmark return` | Hands the review back: commits the edits and comments, pushes the branch and opens a pull request on GitHub. |
-| Author | `scrivmark open <round>` | Checks out the round, in the same viewer: accept, reject, reply, resolve, edit. |
-| Author | `scrivmark close` | Merges the round into the author's branch, keeping the record. |
-| Author | `scrivmark respond` | Or, instead of closing: hands the round back to the reviewer to sign off, once every change is decided. |
-| Reviewer | `scrivmark contest`, `close` or `return` | Signing off: answer replies, reopen threads, contest a decision with a reason, then close the round or send it back to the authors. |
-| Either | `scrivmark compare` / `import` | Preview a redline between two git refs or an offline-edited file (`compare`), or turn offline-edited file(s) directly into a review round (`import`). |
+You never need to type git or CLI commands during a review:
 
-Every lifecycle step above is also available directly in the browser viewer from
-the round pill (<kbd>r</kbd>) and **Compare** (<kbd>c</kbd>), with live
-preflight checklists. `scrivmark return --dry-run` and `close --dry-run` say
-what each step would do and what still stands in the way, changing nothing.
-Authors can ask for a review with `scrivmark request`. `scrivmark --help` lists
-every command.
+1. **Open a manuscript & start a round** — pick a repository from the
+   **Manuscripts** hub (`⌂` or <kbd>m</kbd>), click the round pill at top-left
+   (<kbd>r</kbd>), and click **Start review round**.
+2. **Read, edit, and comment** — hover over any paragraph and press **✎** to
+   edit its Markdown or LaTeX in place (redline appears straight away). Select
+   any passage (including reference-list entries) to leave a yellow margin
+   **Comment** or a blue **Ask agent** card. Edit comment text or commenter
+   attribution freely until handover.
+3. **Decide changes & adjust your view** — click any redline inline (or open
+   **Items** with <kbd>q</kbd>) to **Accept**, **Reject**, or **Undo** changes
+   one by one (with optional *Move to next*) or in bulk. Switch **Markup view**
+   between *All markup*, *Simple markup* (clean prose + red left change bars +
+   comments), *No markup*, and *Original* (the pre-round text). Click **§**
+   (<kbd>o</kbd>) to jump by section or file and toggle resolved comments or
+   source notes.
+4. **Hand back, respond, and merge** — click **Return review…** (or press
+   <kbd>r</kbd>) to inspect the live preflight checklist, edit the AI/review
+   statement, push the branch, and open/update a GitHub PR. Authors open the
+   same round, accept or reject each change (with optional reasons), reply to
+   comments, and either **Close & merge…** into the author branch or **Send back
+   for sign-off…** for another turn.
+5. **Compare versions or import an offline edit** — click **Compare**
+   (<kbd>c</kbd>) to inspect a read-only redline between any two git branches,
+   tags, or commits — or drag-and-drop an offline-edited `.md`, `.qmd`, or
+   `.tex` file from a collaborator to **Preview redline** and **Import as
+   tracked changes** directly into a review round.
 
-## When the authors are AI agents
+---
 
-scrivmark also works the other way round: agents wrote the manuscript, and
-you review it as their supervisor or colleague. You read, edit and comment in
-the viewer as usual; the agents work from the command line, where every
-change and comment is structured data.
+## Key capabilities
 
-1. Ask the agents to set it up: `scrivmark init`, commit `scrivmark.toml`, and keep the
-   manuscript text still while you review (code and analysis can carry on).
-2. Review from your own clone: `scrivmark start`, `serve`, then `return`.
-3. The agents open the round as the authors (`scrivmark open <round> --as
-   "Claude and Codex"`), each naming itself (`SCRIVMARK_AGENT=Codex`). They
-   decide each change on its merits, giving reasons for rejections, reply to
-   every comment, and hand the round back with `scrivmark respond`.
-4. You sign off: see what is new, answer, contest any decision you disagree
-   with, then `close`, or `return` it for another turn.
+### Familiar Word "Review" workflow — over plain text
+
+- **Manuscripts Hub & zero-bash setup.** A lightweight local background service
+  (`systemd --user` on WSL/Linux, `launchd` on macOS — 0% CPU when idle,
+  ~35–45 MB RAM) keeps `http://localhost:8765` ready at all times. Switch
+  manuscripts, browse folders, run `init`, or launch the practice tutorial right
+  in the browser.
+- **Progressive & bulk change triage.** Accept, reject, or undo tracked changes
+  both while reviewing (accept hides local redline while keeping the edit for
+  handover; reject restores the original text with fail-closed undo) and when
+  responding as author.
+- **Four Markup views + display filters.** Switch in-tab between *All markup*,
+  *Simple markup*, *No markup*, and *Original*. Toggle resolved comments and
+  HTML/TeX source notes or jump across sections/files from **§** (<kbd>o</kbd>).
+  A synced second-tab **Reading view** (`/read`, linked in `?`) stays available
+  for dual-monitor reading.
+- **Items panel (<kbd>q</kbd>).** Every change, comment, agent draft, and ask
+  grouped by section, with type/new filters, live handover readiness, and a
+  one-click HTML **Summary** download. <kbd>j</kbd>/<kbd>k</kbd> step through
+  unresolved items.
+- **Compare Documents & offline import (<kbd>c</kbd>).** Compare any two git
+  refs read-only, or "scrivmark" an edited file emailed back from an IDE or
+  Overleaf (normalizing Windows CRLF/BOM automatically) so every offline edit
+  becomes a clickable tracked change.
+- **Nothing is lost on reload.** Unsent comments, replies, and source edits
+  persist in browser storage per round; live updates via SSE keep the page in
+  sync whenever an agent or editor touches the repository.
+
+| Items panel, filtered by type and grouped by section | Clean reading view (in-tab *No markup* or synced second tab) |
+|---|---|
+| ![The Items panel beside the review](docs/img/items.png) | ![The reading view: the same manuscript with every edit applied and nothing marked](docs/img/reading-view.png) |
+
+### Human–AI collaboration (in both directions)
+
+scrivmark treats AI agents (Claude Code, Codex, and Gemini) as first-class
+collaborators using the same review state via structured `--json` CLI commands.
+Every agent action records which system and model wrote it.
+
+**When a human is reviewing with an AI assistant:**
+
+- **Pre-pass drafts.** Ask an agent to read the manuscript and leave private
+  lavender **Agent drafts** (comment-only, line edit, or comment + proposed
+  wording). Keep & apply, edit, keep comment only, drop, or approve/drop ready
+  drafts in bulk.
+- **Ask agent & live selections.** Select text and click **Ask agent** to queue
+  blue margin questions, then tell your agent *"check my asks"* (or simply
+  select text and say *"look at my selection"*). Turn any answer into a live
+  comment or tracked wording edit in one click.
+
+**When AI agents are the authors and a human is reviewing:**
+
+1. Agents initialize the repo (`scrivmark init`) and keep the text steady while
+   you review in the browser (`start` → edit/comment → `return`).
+2. Agents open the round as authors (`scrivmark open <round> --as "Claude and
+   Codex"`), set `SCRIVMARK_AGENT`, decide each change on its merits (giving
+   `--because` reasons for rejections), reply to threads, and run `scrivmark
+   respond`.
+3. You sign off in the browser: inspect what is new, reply or reopen threads,
+   contest any decision you disagree with, and either **Close & merge…** or
+   **Send back to authors…** for another turn.
 
 ![Signing off on a round two agents responded to: their decisions with reasons, replies, and what is new, in the Items panel](docs/img/signoff.png)
 
-The record shows which agent did what, and why each edit was accepted or
-rejected. While the round is with the agents, your viewer is read-only. The
-agent guide (`scrivmark skill --install`) tells agents how to act as
-authors.
+### LaTeX and Quarto manuscripts
+
+- **LaTeX** (requires `pandoc ≥ 3.7`, checked by `scrivmark doctor`):
+  `scrivmark init` finds root `.tex` documents, follows `\input`/`\include`,
+  and locates `\bibliography{...}`. Preambles expand `\newcommand` macros while
+  hiding boilerplate (preamble edits appear above the text); headings and their
+  `\label` form one block; `\ref`/`\eqref`/`\cref`/`\autoref` are numbered;
+  `%` comments display as toggleable grey source notes; PDF figures render via
+  `pdftocairo` and `tikzpicture` environments compile in a sandbox (`pdflatex`
+  + macOS sandbox / Linux `bubblewrap`).
+- **Quarto (`.qmd`):** rendered directly via pandoc (prose, citations,
+  equations, cross-references, and tracked changes work; executed Quarto code
+  outputs are not rendered yet).
+
+---
 
 ## See a finished round
 
 [scrivmark-tutorial-example](https://github.com/BWBrook/scrivmark-tutorial-example)
-is the tutorial manuscript after one complete round, on 3–4 November 2026.
-Barry W. Brook reviewed it with Claude, which answered his asks as he read.
-Claude then played the fictional author: it accepted 17 of the 19 tracked
-changes, rejected 2 with reasons, and answered all 11 comments with replies
-and revisions. Clone it to step through the round in the viewer. This is what
-the author saw on opening it (in an earlier version of the viewer):
+is the wombat tutorial manuscript after a full round (3–4 November 2026):
+Barry W. Brook reviewed it with Claude, then Claude played the fictional author
+(17 accepted, 2 rejected with reasons, 11 comments answered). Clone it and open
+it in the Hub to step through the completed record.
 
 ![The returned round in the author's view: tracked changes inline, the reviewer's comments in the margin](docs/img/example-round.png)
 
-## The viewer
+---
 
-The viewer listens on port 8765 (set another with `[viewer] port = 8800` in
-`scrivmark.toml`, or `--port`) and keeps the same address across restarts, so
-a bookmark keeps working. One viewer runs per repository; starting another
-prints the running one's address. `scrivmark url` prints it too.
+## CLI & launcher reference
 
-A launcher that sets `$PORT`, such as the Claude desktop app's browser pane,
-is obeyed. A minimal `.claude/launch.json`:
+Every browser action has a matching CLI command (all supporting `--json` for
+agents and scripts). Run `scrivmark --help` for the complete list.
 
-```json
-{
-  "version": "0.0.1",
-  "configurations": [
-    { "name": "scrivmark", "runtimeExecutable": "scrivmark",
-      "runtimeArgs": ["serve"], "port": 8765, "autoPort": false }
-  ]
-}
-```
+| Area | Command | What it does |
+|---|---|---|
+| **Launch** | `scrivmark launcher install` | Installs the lightweight background Hub service (`systemd --user` / `launchd`) and clickable Desktop / Start Menu / macOS App shortcut. Check with `status`; remove with `uninstall`. |
+| **Launch** | `scrivmark hub` | Runs the multi-manuscript Hub directly (`--ensure` starts it detached if needed; `--stop` stops it). |
+| **Launch** | `scrivmark serve` / `stop` / `url` | Runs or controls a single-repository viewer in the current directory. |
+| **Setup** | `scrivmark tutorial` | Creates a standalone copy of the wombat practice manuscript (`TUTORIAL.md` inside). |
+| **Setup** | `scrivmark init [FILES...]` | Detects sources, bibliography, and CSL and writes `scrivmark.toml` (committed on the first round branch). |
+| **Setup** | `scrivmark whoami` / `doctor` / `skill --install` | Configures your identity, checks dependencies/updates, and installs the agent guide for Claude, Codex, and Gemini. |
+| **Round** | `scrivmark start` / `abandon` / `request` | Starts a round branch (`review/<id>`), abandons an unreturned round (tagged for recovery), or requests a review. |
+| **Round** | `scrivmark return` / `open <id>` / `respond` / `close` | Hands the review to authors, checks out a round, sends responses for sign-off, or closes and merges into the author branch (`--dry-run` previews safely). |
+| **Compare** | `scrivmark compare OLD [NEW]` | Previews a redline between two git refs (e.g. `main..HEAD`) or an offline-edited file (`--html -o diff.html`). |
+| **Compare** | `scrivmark import FILE...` | Imports offline-edited file(s) into a new (or `--into-current`) review round as live tracked changes (`--as "Name"`, `--dry-run`). |
+| **Export** | `scrivmark export [ROUND] [--html] [-o FILE]` | Exports a round's changes, comments, and decisions as Markdown or standalone HTML. |
 
-`"autoPort": false` makes a busy port fail visibly instead of moving.
+### Ports, security, and IDE browser panes
 
-The viewer answers only on your own machine, and refuses requests that come
-from other websites.
+- The viewer binds strictly to `127.0.0.1` (default port `8765`, configurable
+  via `--port`, `$PORT`, or `[viewer] port` in `scrivmark.toml`), checks the
+  `Host` and `Origin` headers, and uses an `HttpOnly` `SameSite=Strict` cookie
+  so external websites cannot reach it.
+- In Hub mode, file watching pauses automatically whenever no browser tab is
+  open, keeping idle usage at 0% CPU and ~35–45 MB RAM.
+- For desktop-app browser panes (e.g. Claude Desktop's `.claude/launch.json`),
+  run `scrivmark serve` with `"port": 8765` and `"autoPort": false`.
 
-## LaTeX manuscripts
-
-A LaTeX grant or paper gets the same viewer, tracked changes, comments and
-rounds as a Markdown one, read through pandoc's LaTeX reader. It needs pandoc
-3.7 or later, the first version that can read LaTeX without reaching other
-files; scrivmark refuses LaTeX on older versions, and `scrivmark doctor` says
-so.
-
-`scrivmark init` finds the documents (each file with `\documentclass` and
-`\begin{document}`, preferring those in a directory with a `.latexmkrc`),
-follows `\input` and `\include`, and takes the bibliography from
-`\bibliography{...}`.
-
-- The preamble is not shown, but its `\newcommand` definitions are expanded,
-  and selections across simple macros map back to the source.
-  A change to the preamble is listed above the text, the changed lines only.
-- A heading and the `\label` on the lines after it are one block.
-- `%` comments show as grey "comment in the source" notes.
-- `\ref`, `\eqref`, `\cref` and `\autoref` are numbered from the document's
-  own labels.
-- Figures are looked for beside the document and under its `\graphicspath`.
-  PDF figures are shown as PNGs (needs `pdftocairo`, from Poppler) and each
-  `tikzpicture` is compiled on its own to SVG (needs `pdflatex`). Without the
-  tools, those figures show as placeholders. The compile runs in a sandbox
-  (built in on macOS; `bubblewrap` on Linux) that keeps it from reading your
-  own files, and pictures are not compiled without one; `scrivmark doctor`
-  says whether it is working.
-- The viewer is a faithful reading of the words, not of the page: build the
-  PDF as usual to check layout and page limits.
-- Citation style: pandoc's default author-date unless `csl` in
-  `scrivmark.toml` names a CSL file.
+---
 
 ## Updating
 
 ```bash
 uv tool install --reinstall git+https://github.com/BWBrook/scrivmark
 scrivmark skill --install
+scrivmark launcher install   # refreshes the background Hub service if installed
 ```
 
-Then restart any running viewer. `scrivmark --version` shows the release you
-have, and [CHANGELOG.md](CHANGELOG.md) says what changed in each.
+---
 
-## How it works
+## How it works & safety guarantees
 
-The design, and the decisions behind it, are in
-[`docs/DESIGN.md`](docs/DESIGN.md), which also says what is built and what is
-still planned. Its independent reviews and audits, and what was done about
-each finding, are in [`docs/audits/`](docs/audits/). In short:
+The full architecture and design rationale live in
+[`docs/DESIGN.md`](docs/DESIGN.md), and independent adversarial audits live in
+[`docs/audits/`](docs/audits/). The core invariants:
 
-- a review round is a branch, `review/<round>`, cut from the author's branch;
-- when the reviewer returns it, every difference is frozen into a numbered
-  list of changes in `reviews/<round>.json`, and tags keep both versions;
-- a comment is anchored to its source text and its surroundings, and follows
-  the passage through edits; where it cannot be sure which passage a comment
-  belongs to, it says so and asks to be re-attached, rather than guessing;
-- rejecting a change restores the original only if the text, and the text
-  around it, are exactly as scrivmark expects; otherwise it refuses and
-  changes nothing;
-- every write is checked against the version you were looking at, so a
-  decision made on a stale page is refused, not applied to text you have not
-  seen;
-- closing merges the round with a merge commit, so the history shows the
-  whole review.
+- Each review round is a git branch (`review/<round>`); returning freezes
+  every change into `reviews/<round>.json` with snapshot tags, and closing
+  merges with `--no-ff` so the full review stays in git history.
+- Comments anchor to exact source text plus surrounding context and track
+  across edits; if a passage is rewritten past recognition or becomes
+  ambiguous, scrivmark flags it for manual re-attachment rather than guessing.
+- Rejecting a change restores original text only when the text and its
+  neighbourhood match exactly; otherwise it fails closed without modifying the
+  file.
+- Every mutating action checks the revision (`rev`) the user or agent last saw,
+  refusing stale writes rather than overwriting concurrent edits.
 
-## Limits
+### Current limits
 
-- `.qmd` files render with pandoc, not Quarto, so Quarto's own features and
-  code outputs are not shown yet.
+- `.qmd` files render via pandoc rather than Quarto, so executed Quarto code
+  outputs are not shown yet.
 - In LaTeX, body text on the same line as `\begin{document}` is not shown, and
-  an `\input` that shares its line with text appears after its paragraph
-  rather than in place.
-- One reviewer per round, and no live co-editing; both are out of scope.
+  an `\input` sharing a line with text appears after its paragraph.
+- One reviewer per round and no live multi-user co-editing (both out of scope).
+
+---
 
 ## How this work is done
 
-Developed by Barry W. Brook with AI collaborators.
+Developed by Barry W. Brook with AI collaborators:
 
-- **Gemini (Gemini 4 Neon, in Antigravity)** carried out the December 2026
-  front-end UX overhaul and Word-Review parity work (progressive and bulk
-  Accept/Reject/Undo across Reviewing and Author modes, Markup view modes
-  including Original, display filters and section outline, zero-terminal browser
-  round-lifecycle manager with preflight modals, and Compare Documents /
-  offline-edit import).
-- **Claude (Fable 5.2, in Claude Code)** has developed and maintained it
-  since 14 November 2026 (version 0.8 on).
-- **Claude (Opus 5.5, in Claude Code)** surveyed existing tools, ran the
-  design interview with Barry, wrote the design and most of the
-  implementation up to 0.7, and adjudicated the reviews. Claude Sonnet 5.5 subagents
-  drafted some features and fixes under its direction.
-- **Codex (`gpt-6.1-sol`)** carried out the independent adversarial reviews
-  of the design, the code and later fixes.
-- **GPT-6 Pro** carried out an external audit of the whole repository,
-  commissioned by Barry.
-- The first collaborators to use it on real manuscripts reported most of the
-  problems fixed since 0.1.
+- **Gemini (Gemini 4 Neon, in Antigravity)** built the December 2026 UX
+  overhaul and Word-Review parity features: progressive and bulk
+  Accept/Reject/Undo across Reviewing and Author modes, four Markup view modes
+  (*All*, *Simple*, *No markup*, *Original*), display filters and section
+  outline, zero-terminal browser round-lifecycle manager with preflight modals,
+  Compare Documents and offline-edit import, the multi-manuscript Hub and
+  `systemd`/`launchd`/desktop launcher, and Gemini skill parity.
+- **Claude (Fable 5.2, in Claude Code)** developed and maintained scrivmark
+  from version 0.8 on (14 November 2026 onward).
+- **Claude (Opus 5.5, in Claude Code)** surveyed existing tools, ran the design
+  interview with Barry, wrote the design and core implementation through 0.7,
+  and adjudicated reviews (with Claude Sonnet 5.5 subagents assisting).
+- **Codex (`gpt-6.1-sol`)** carried out independent adversarial reviews of the
+  design, implementation, and fixes.
+- **GPT-6 Pro** carried out an external full-repository audit commissioned by
+  Barry.
 
-## Citation
+## Citation & Licence
 
-See [`CITATION.cff`](CITATION.cff).
-
-## Licence
-
-Code is released under the [MIT Licence](LICENSE). Text, figures and data
-created for this project are released under [CC BY-SA 4.0](LICENSE-CONTENT).
-The tutorial cites two published papers, whose bibliographic details come from
-Crossref.
+See [`CITATION.cff`](CITATION.cff) for citation metadata. Code is released
+under the [MIT Licence](LICENSE); text, figures, and documentation are released
+under [CC BY-SA 4.0](LICENSE-CONTENT). The tutorial cites two published
+papers whose bibliographic details come from Crossref.
