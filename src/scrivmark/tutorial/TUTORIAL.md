@@ -5,8 +5,10 @@ and sunny burrows. It has a few problems for you to fix and comment on. You
 will play both parts: first the **reviewer**, then the **author** who
 responds. Nothing here touches Word.
 
-You need `git` and `pandoc`. If you are working with Claude Code or Codex, it
-can do any of the commands below for you; just ask.
+You need `git` and `pandoc`. Once the viewer is open, you can run the whole
+round from the browser — no terminal commands needed after starting `scrivmark
+serve`. If you are working with Claude Code, Codex or Gemini, it can run any of
+the CLI equivalents for you too.
 
 ## 0. Say who you are (once)
 
@@ -19,16 +21,15 @@ scrivmark whoami --name "Your Name" --statement "Reviewed by Your Name working w
 
 ## 1. Review it (about 3 minutes)
 
-Start a review round and open the viewer:
+Start the viewer in this folder (or start a round from the CLI with `scrivmark start`):
 
 ```bash
-scrivmark start
 scrivmark serve
 ```
 
 Open `http://localhost:8765` in your browser, or in the browser pane beside
-your Claude or Codex chat. (Ask the agent: "run `scrivmark serve` in the
-background and open it in the browser pane".)
+your Claude, Codex or Gemini chat. Click the round pill at top-left (or press
+`r`) and click **Start review round** — or run `scrivmark start` beforehand.
 
 Now, in the viewer:
 
@@ -37,14 +38,23 @@ Now, in the viewer:
    Save with Ctrl-Enter or ⌘-Enter. Your change appears as redline.
 2. **Comment.** In the Results, select *Occupancy was highest for north-west
    burrows* and press **Comment**: "Give the estimates with their intervals."
+   You can edit the comment text or commenter name/attribution until handover.
 3. **Use your agent.** In the chat, say:
 
    > Do a scrivmark pre-pass on this manuscript: leave draft comments, with
    > suggested wording where it helps.
 
-   Drafts appear in yellow in the margin. **Keep** the good ones (any wording
-   is applied as a real edit) and **Drop** the rest.
-4. **Ask about a passage.** Select *thermal benefits drive the choice of
+   Agent drafts appear in lavender in the margin (your live comments are warm
+   yellow). **Keep & apply** or **Keep** the good ones, **Edit** if needed,
+   **Drop** the rest, or approve/drop them in bulk.
+4. **Decide edits & switch Markup view.** Click any tracked change inline (or
+   open **Items** with `q`) to **Accept** or **Reject** it one by one (with
+   **Move to next**), or use the bulk **Accept all** / **Reject all** buttons.
+   Use the **Markup view** dropdown to switch between *All markup*, *Simple
+   markup* (clean text with left change bars + comments), *No markup*, and
+   *Original* (before the round began). Press **§** (`o`) to jump by section or
+   toggle resolved comments and source notes.
+5. **Ask about a passage.** Select *thermal benefits drive the choice of
    burrow*, press **Ask agent**, and type "Is this overclaimed?". The question
    waits as a blue card in your margin. Queue as many as you like while you
    read, then tell the agent "check my asks": its answers appear on the cards.
@@ -58,33 +68,28 @@ Now, in the viewer:
 There's also a doubled word in the Discussion. Fix it or leave it for the
 agent.
 
-When you're done, hand the round back:
-
-```bash
-scrivmark return
-```
+When you're done, hand the round back: click **Return review…** in the banner
+or round menu (`r`) to review the preflight checklist and confirm (CLI:
+`scrivmark return`).
 
 ## 2. Respond to it (about 2 minutes)
 
-Now be the author. Stop the viewer (Ctrl-C), then:
+Now be the author — right in the same browser tab:
 
-```bash
-scrivmark rounds
-scrivmark open <round id> --as "Sam Student"
-scrivmark serve
-```
+1. Click the round pill at top-left (`r`) to open **Review rounds**.
+2. Under **Identity & persona**, type `Sam Student` and click **Switch
+   persona** (CLI equivalent: `scrivmark open <round id> --as "Sam Student"`).
 
-In the viewer, click a change to **Accept** or **Reject** it (or press `j` to
-move to it and Enter to decide). Rejecting puts the original text back, and
-each decision can be undone straight afterwards. Reply to the comments and
-**Resolve** them. Edit anything you like with ✎ as well; your own edits never
-need deciding.
+The viewer switches straight to **Responding** mode. Click a change to
+**Accept** or **Reject** it (or press `j` to move to it and Enter to decide, or
+use **Accept all** / **Reject all**). Rejecting puts the original text back,
+and any decision can be undone from the toast or from **Items** (*Show done*).
+Reply to the comments and **Resolve** them. Edit anything you like with ✎ as
+well; your own edits never need deciding.
 
-Then finish:
-
-```bash
-scrivmark close
-```
+Then finish: click **Close & merge…** in the banner or round menu (`r`) — or
+**Send back for sign-off…** to hand the round back to the reviewer first (CLI:
+`scrivmark close` / `scrivmark respond`).
 
 The round merges into `main`. Its full record, every change with its
 decision and every comment thread, stays in `reviews/`. See it with:
@@ -94,7 +99,19 @@ cat reviews/*.json
 git log --oneline --graph
 ```
 
-## 3. On a real manuscript
+## 3. Compare versions or import an offline edit
+
+Have a collaborator who edited `paper.md` outside git (in an IDE, Overleaf, or
+by email)? Click **Compare** (`c`) in the viewer:
+
+- **Import offline edit:** drop their edited `.md`/`.qmd`/`.tex` file to
+  **Preview redline** first, then click **Import as tracked changes** to turn
+  every offline edit into a live scrivmark review round (CLI:
+  `scrivmark import edited.md --as "Jane Doe"`).
+- **Compare git versions:** pick any two branches, tags, commits or the working
+  tree to inspect a read-only redline (CLI: `scrivmark compare main..HEAD`).
+
+## 4. On a real manuscript
 
 In the manuscript's repository:
 
@@ -105,15 +122,9 @@ scrivmark init paper.md
 Name the manuscript files in reading order
 (`scrivmark init intro.md methods.md results.md discussion.md`), so notes and
 old drafts in the repository stay out of the review. `scrivmark init` on its
-own shows what it would pick, without writing anything. After that:
-
-- the reviewer runs `scrivmark start`, reviews, then `scrivmark return`. With
-  a GitHub remote, this pushes the round and opens a pull request, which
-  notifies the author;
-- the author runs `scrivmark open <round id>`, works through it, and runs
-  `scrivmark close`.
-
-An author can also ask for a review with
-`scrivmark request --reviewer "Name" --github <user>`.
+own shows what it would pick, without writing anything. After that, run
+`scrivmark serve` and drive the whole review lifecycle from the browser (or use
+the CLI: `start`, `return`, `open`, `respond`, `close`, `request`, `compare`,
+`import`).
 
 `scrivmark --help` lists everything, and `scrivmark doctor` checks your setup.

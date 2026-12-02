@@ -148,3 +148,31 @@ def test_abandon_checkout_open_and_request_endpoints(repo):
     co = c.post("/api/round/checkout", json={"branch": "main"})
     assert co.status_code == 200 and co.json()["switched"] is True
     assert gitutil.current_branch(repo) == "main"
+
+
+def test_skill_install_and_doctor_support_gemini_alongside_claude_and_codex(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from scrivmark import config, release
+    from scrivmark.cli import app
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SCRIVMARK_AS", "Barry W. Brook")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setattr(config, "IDENTITY", tmp_path / "none.toml")
+    monkeypatch.setattr(release, "latest", lambda: None)
+    monkeypatch.chdir(tmp_path)
+    for rel in (".claude", ".codex", ".gemini/config"):
+        (tmp_path / rel).mkdir(parents=True)
+
+    res = CliRunner().invoke(app, ["skill", "--install"])
+    assert res.exit_code == 0, res.output
+    for rel in (".claude", ".codex", ".gemini/config"):
+        assert (tmp_path / rel / "skills" / "scrivmark" / "SKILL.md").exists()
+
+    doc = CliRunner().invoke(app, ["doctor"])
+    assert doc.exit_code == 0, doc.output
+    assert "✓ agent guide in .claude" in doc.output
+    assert "✓ agent guide in .codex" in doc.output
+    assert "✓ agent guide in .gemini/config" in doc.output
+

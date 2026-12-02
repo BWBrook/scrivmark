@@ -340,9 +340,20 @@ Do not edit the files; `close` and `return` refuse while a hand edit is there.
   thread resolved. `scrivmark close --dry-run --json` lists what is still
   pending or open, and whether the author branch has moved, without changing
   anything.
-- `scrivmark export [ROUND] [--html] [-o FILE]` writes a readable summary of a
-  round, for archiving or for someone without scrivmark. The JSON record in
-  `reviews/` stays the authoritative one.
+- **Export & compare.**
+  - `scrivmark export [ROUND] [--html] [-o FILE]` writes a readable summary of a
+    round, for archiving or for someone without scrivmark. The JSON record in
+    `reviews/` stays the authoritative one.
+  - `scrivmark compare OLD [NEW] [--html] [-o FILE] [--json]` previews a redline
+    between two git refs (e.g. `main..HEAD`, `HEAD~1`), or between a local
+    offline-edited file (`scrivmark compare edited.md [--target paper.md]
+    [--base main]`) and the manuscript, changing nothing on disk.
+  - `scrivmark import FILE... [--as "Name"] [--branch main] [--into-current]
+    [--dry-run] [--json]` turns offline-edited `.md`/`.qmd`/`.tex` file(s) from
+    a collaborator or external editor into live tracked changes on a new (or
+    current open) review round, normalizing CRLF/BOM automatically. Always run
+    `--dry-run --json` first if you want to inspect the change count before
+    creating a branch.
 
 ## Conflicts and refusals
 

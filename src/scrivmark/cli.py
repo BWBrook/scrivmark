@@ -83,7 +83,7 @@ def _chain(rv: review.Review, expect: str | None, i: int) -> str | None:
     return expect if i == 0 or expect is None else rv.after
 
 
-By = Annotated[Optional[str], typer.Option("--by", help="The agent acting, as 'Agent (model)', e.g. 'Codex' or 'Claude (model)'. "
+By = Annotated[Optional[str], typer.Option("--by", help="The agent acting, as 'Agent (model)', e.g. 'Codex', 'Claude (model)' or 'Gemini (model)'. "
                                             "Default: $SCRIVMARK_AGENT. Recorded beside the side's initials.")]
 
 
@@ -174,17 +174,17 @@ def doctor(as_json: Json = False):
     from importlib.resources import files
 
     current = (files("scrivmark") / "skill" / "SKILL.md").read_text()
-    for home in (Path.home() / ".claude", Path.home() / ".codex"):
+    for label, home in _agent_homes():
         guide = home / "skills" / "scrivmark" / "SKILL.md"
         if not home.exists():
             continue
         if not guide.exists():
-            check(f"agent guide in {home.name}", False, "not installed; run `scrivmark skill --install`")
+            check(f"agent guide in {label}", False, "not installed; run `scrivmark skill --install`")
         elif guide.read_text() != current:
-            check(f"agent guide in {home.name}", False, "out of date; run `scrivmark skill --install`")
+            check(f"agent guide in {label}", False, "out of date; run `scrivmark skill --install`")
         else:
             how = "linked" if guide.parent.is_symlink() else "copied; rerun `scrivmark skill --install` after upgrading"
-            check(f"agent guide in {home.name}", True, how)
+            check(f"agent guide in {label}", True, how)
     try:
         root = _root()
         ms = config.load(root)
@@ -220,9 +220,17 @@ def _ver(v: str) -> tuple[int, ...]:
         return (0,)
 
 
+def _agent_homes() -> list[tuple[str, Path]]:
+    return [
+        (".claude", Path.home() / ".claude"),
+        (".codex", Path.home() / ".codex"),
+        (".gemini/config", Path.home() / ".gemini" / "config"),
+    ]
+
+
 @app.command()
-def skill(install: Annotated[bool, typer.Option(help="Link the guide into ~/.claude/skills and ~/.codex/skills.")] = False):
-    """Show or install the agent guide that teaches Claude and Codex to use scrivmark.
+def skill(install: Annotated[bool, typer.Option(help="Link the guide into ~/.claude/skills, ~/.codex/skills and ~/.gemini/config/skills.")] = False):
+    """Show or install the agent guide that teaches Claude, Codex and Gemini to use scrivmark.
 
     Installing links to the guide inside this scrivmark installation, so it
     stays current when scrivmark is upgraded. On a Windows drive (a WSL path
@@ -236,7 +244,7 @@ def skill(install: Annotated[bool, typer.Option(help="Link the guide into ~/.cla
     with as_file(files("scrivmark") / "skill") as src:
         src = Path(src).resolve()
         done = []
-        for home in (Path.home() / ".claude", Path.home() / ".codex"):
+        for _, home in _agent_homes():
             if not home.exists():
                 continue
             skills = home.resolve() / "skills"
@@ -252,7 +260,7 @@ def skill(install: Annotated[bool, typer.Option(help="Link the guide into ~/.cla
             else:
                 dest.symlink_to(src, target_is_directory=True)
                 done.append(f"{dest} -> {src}")
-    typer.echo("Installed:\n  " + "\n  ".join(done) if done else "Found neither ~/.claude nor ~/.codex.")
+    typer.echo("Installed:\n  " + "\n  ".join(done) if done else "Found none of ~/.claude, ~/.codex or ~/.gemini/config.")
 
 
 @app.command()

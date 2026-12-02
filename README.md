@@ -30,18 +30,23 @@ repository.
   sit in the margin, anchored to their passage, and follow it as the text is
   edited. You can edit or delete your own comments until you hand the review back.
 - **Ask your AI collaborator.** Select text and press **Ask agent**, or tell
-  Claude or Codex "look at my selection". Answers appear on a card in the
-  margin, and an answer can become a comment, or its proposed wording a
+  Claude, Codex or Gemini "look at my selection". Answers appear on a card in
+  the margin, and an answer can become a comment, or its proposed wording a
   tracked edit, with one click.
 - **Keep or drop agent drafts.** An agent can do a first critical read and
-  leave draft comments and edits, each marked with which agent wrote it. Keep,
-  edit or drop each one, or keep them all at once.
+  leave lavender draft comments and edits, each marked with which agent wrote
+  it. Keep, edit or drop each one, or approve/drop ready drafts in bulk.
+- **Accept, reject and undo live edits.** Work through tracked changes one by
+  one (with optional *Move to next*) or in bulk while reviewing, as well as in
+  author mode. Edit any unseen comment's text or commenter attribution on the
+  fly.
 
 **For the author**
 
-- **Accept or reject each change**, by clicking it or from the keyboard, and
-  undo a decision if you change your mind. Rejecting restores the original
-  text, and refuses rather than guesses if the text around it has moved.
+- **Accept or reject each change**, one by one or in bulk, by clicking it or
+  from the keyboard, and undo any decision if you change your mind. Rejecting
+  restores the original text, and refuses rather than guesses if the text
+  around it has moved.
 - **Reply to and resolve comments**, and edit the text freely: your own edits
   need no decision. Give a reason with a decision if you like.
 - **Close the round** when every change is decided and every comment settled,
@@ -50,15 +55,26 @@ repository.
 
 **For both**
 
+- **Word-style Markup view & filters.** Switch in-tab between *All markup*,
+  *Simple markup* (clean text with left-margin change bars + comments), *No
+  markup* (clean prose), and *Original* (the manuscript before the round
+  began). Press **§** (<kbd>o</kbd>) to jump by section or file and toggle
+  resolved comments or source notes. A synced second-tab **Reading view**
+  (`/read`) is also available from `?`.
+- **Zero-terminal round manager.** Click the round pill at top-left (or press
+  <kbd>r</kbd>) to start a new round, open or switch rounds, switch persona,
+  preview preflight checks, return/open PRs, respond for sign-off, close &
+  merge, abandon, or fetch from origin — all without leaving the browser.
+- **Compare Documents & offline import.** Click **Compare** (<kbd>c</kbd>) or
+  run `scrivmark compare` / `scrivmark import` to compare any two git versions
+  as a redline, or drag-and-drop an offline-edited `.md`/`.qmd`/`.tex` file to
+  preview its redline and import it into a review round as live tracked
+  changes.
 - **Items** (or press <kbd>q</kbd>) lists everything in the round by section,
   with filters for changes, comments, drafts and asks. It says whether the
   round is ready to hand on and what still stands in the way, and offers a
   summary of the round to download. <kbd>j</kbd> and <kbd>k</kbd> step
   through whatever is still open.
-- **Reading view** opens the manuscript as it now reads, every edit in and
-  nothing marked, in a second tab. It follows your place in the review tab,
-  and a click on a passage there takes you back to it. On a laptop, put the
-  two tabs side by side or switch between them.
 - **Nothing you write is lost.** Half-written comments, replies and edits are
   kept in your browser and come back if the page reloads.
 - **Live.** When an agent (or anyone else working in the repository) changes
@@ -69,8 +85,8 @@ repository.
 | ![The Items panel beside the review](docs/img/items.png) | ![The reading view: the same manuscript with every edit applied and nothing marked](docs/img/reading-view.png) |
 
 **For your AI collaborator.** scrivmark has a command line made for agents,
-with machine-readable output, and an agent guide that Claude Code and Codex
-read. An agent can draft a whole review in one batch (checking it first with
+with machine-readable output, and an agent guide that Claude Code, Codex and
+Gemini (Antigravity) read. An agent can draft a whole review in one batch (checking it first with
 a dry run that shows each edit in its sentence), answer your asks, summarise a
 returned review, make the edits you ask for, and draft replies for you to
 approve. Everything an agent drafts is recorded as drafted by that agent, so
@@ -97,7 +113,7 @@ The tutorial creates a one-page practice manuscript with a few problems to
 fix. Follow [its walk-through](src/scrivmark/tutorial/TUTORIAL.md): you review
 it, then respond as its author, in about five minutes.
 
-To let Claude Code or Codex help, install the agent guide once:
+To let Claude Code, Codex or Gemini help, install the agent guide once:
 
 ```bash
 scrivmark skill --install
@@ -117,10 +133,14 @@ scrivmark skill --install
 | Author | `scrivmark close` | Merges the round into the author's branch, keeping the record. |
 | Author | `scrivmark respond` | Or, instead of closing: hands the round back to the reviewer to sign off, once every change is decided. |
 | Reviewer | `scrivmark contest`, `close` or `return` | Signing off: answer replies, reopen threads, contest a decision with a reason, then close the round or send it back to the authors. |
+| Either | `scrivmark compare` / `import` | Preview a redline between two git refs or an offline-edited file (`compare`), or turn offline-edited file(s) directly into a review round (`import`). |
 
-`scrivmark return --dry-run` and `close --dry-run` say what each step would do
-and what still stands in the way, changing nothing. Authors can ask for a
-review with `scrivmark request`. `scrivmark --help` lists every command.
+Every lifecycle step above is also available directly in the browser viewer from
+the round pill (<kbd>r</kbd>) and **Compare** (<kbd>c</kbd>), with live
+preflight checklists. `scrivmark return --dry-run` and `close --dry-run` say
+what each step would do and what still stands in the way, changing nothing.
+Authors can ask for a review with `scrivmark request`. `scrivmark --help` lists
+every command.
 
 ## When the authors are AI agents
 
@@ -260,6 +280,12 @@ each finding, are in [`docs/audits/`](docs/audits/). In short:
 
 Developed by Barry W. Brook with AI collaborators.
 
+- **Gemini (Gemini 4 Neon, in Antigravity)** carried out the December 2026
+  front-end UX overhaul and Word-Review parity work (progressive and bulk
+  Accept/Reject/Undo across Reviewing and Author modes, Markup view modes
+  including Original, display filters and section outline, zero-terminal browser
+  round-lifecycle manager with preflight modals, and Compare Documents /
+  offline-edit import).
 - **Claude (Fable 5.2, in Claude Code)** has developed and maintained it
   since 14 November 2026 (version 0.8 on).
 - **Claude (Opus 5.5, in Claude Code)** surveyed existing tools, ran the
