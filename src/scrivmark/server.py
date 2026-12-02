@@ -81,6 +81,7 @@ class Viewer:
         self.token = saved.get("token") or secrets.token_urlsafe(18)
         self.cache: tuple[str, dict] | None = None
         self.clean_cache: tuple[str, dict] | None = None
+        self.original_cache: tuple[str, dict] | None = None
         self.lock = threading.Lock()
         self.listeners: set[asyncio.Queue] = set()
         self.server: uvicorn.Server | None = None
@@ -114,22 +115,50 @@ class Viewer:
         with self.lock:
             return self._state()
 
+    def _clean(self) -> dict:
+        ms = config.load(self.root)
+        paths = [config.CONFIG, *ms.files, *ms.bibliography, *([ms.csl] if ms.csl else [])]
+        key = f"clean:{gitutil.current_branch(self.root)}:{revision(self.root, paths)}"
+        if self.clean_cache and self.clean_cache[0] == key:
+            return self.clean_cache[1]
+        try:
+            html, _ = render.render(self.root, ms)
+        except RuntimeError as e:
+            html = f"<pre class='scrv-error'>{_esc(str(e))}</pre>"
+        rv = self.current()
+        data = {"key": key, "html": html, "title": ms.title, "round": rv.id if rv else None}
+        self.clean_cache = (key, data)
+        return data
+
     def clean(self) -> dict:
         """The manuscript as it now reads, every edit in and nothing marked:
         what the reading tab shows. It depends only on the sources."""
         with self.lock:
+            return self._clean()
+
+    def original(self) -> dict:
+        """The manuscript as it stood before this review round began (at its
+        base commit), with no tracked changes or comments."""
+        with self.lock:
+            rv = self.current()
+            if rv is None:
+                return {**self._clean(), "base": None, "author_branch": gitutil.current_branch(self.root)}
             ms = config.load(self.root)
-            paths = [config.CONFIG, *ms.files, *ms.bibliography, *([ms.csl] if ms.csl else [])]
-            key = f"clean:{gitutil.current_branch(self.root)}:{revision(self.root, paths)}"
-            if self.clean_cache and self.clean_cache[0] == key:
-                return self.clean_cache[1]
+            base = rv.rec["round"]["base"]
+            paths = [config.CONFIG, *ms.bibliography, *([ms.csl] if ms.csl else [])]
+            key = f"orig:{rv.id}:{base}:{revision(self.root, paths)}"
+            if self.original_cache and self.original_cache[0] == key:
+                return self.original_cache[1]
+            overrides = {rel: gitutil.show(self.root, base, rel) for rel in ms.files}
             try:
-                html, _ = render.render(self.root, ms)
+                html, _ = render.render(self.root, ms, overrides=overrides)
             except RuntimeError as e:
                 html = f"<pre class='scrv-error'>{_esc(str(e))}</pre>"
-            rv = self.current()
-            data = {"key": key, "html": html, "title": ms.title, "round": rv.id if rv else None}
-            self.clean_cache = (key, data)
+            data = {
+                "key": key, "html": html, "title": ms.title, "round": rv.id,
+                "base": base, "author_branch": rv.rec["round"]["author_branch"],
+            }
+            self.original_cache = (key, data)
             return data
 
     def _state(self) -> dict:
@@ -302,11 +331,22 @@ def build_app(viewer: Viewer) -> Starlette:
         with Sec-Fetch-Site; the frame-ancestors policy stops it being framed."""
         return local_host(request) and request.headers.get("sec-fetch-site", "none") in ("none", "same-origin")
 
+    NO_REV_PATHS = (
+        "/api/selection", "/api/source",
+        "/api/round/start", "/api/round/open", "/api/round/request",
+        "/api/round/act-as", "/api/round/checkout", "/api/round/fetch",
+    )
+    ALLOW_WAITING_PATHS = (
+        "/api/selection",
+        "/api/round/start", "/api/round/open", "/api/round/request",
+        "/api/round/act-as", "/api/round/checkout", "/api/round/fetch",
+    )
+
     def guard(handler, mutate: bool = False):
         async def inner(request: Request):
             if not authorised(request):
                 return JSONResponse({"error": "Not authorised. Open the address scrivmark printed."}, status_code=403)
-            if mutate and request.url.path not in ("/api/selection", "/api/source"):
+            if mutate and request.url.path not in NO_REV_PATHS:
                 try:
                     sent = json.loads(await request.body() or b"{}")
                 except ValueError:
@@ -314,7 +354,7 @@ def build_app(viewer: Viewer) -> Starlette:
                 if not sent.get("rev"):
                     return JSONResponse({"error": "This page is out of date; it has refreshed, please try again.",
                                          "stale": True}, status_code=409)
-            if mutate and request.url.path != "/api/selection":
+            if mutate and request.url.path not in ALLOW_WAITING_PATHS:
                 rv = viewer.current()
                 if rv and viewer.mode(rv) == "waiting":
                     return JSONResponse({"error": "It is the other side's turn in this round, so this viewer is "
@@ -337,6 +377,8 @@ def build_app(viewer: Viewer) -> Starlette:
                 return JSONResponse({"error": str(e)}, status_code=400)
             if mutate:
                 viewer.cache = None
+                viewer.clean_cache = None
+                viewer.original_cache = None
                 await viewer.notify()
             return result
         return inner
@@ -403,10 +445,140 @@ def build_app(viewer: Viewer) -> Starlette:
 
     def preflight(request: Request, b: dict):
         viewer.need()
-        return JSONResponse(rounds.preflight(viewer.root))
+        qp = request.query_params
+        step = qp.get("step") or None
+        statement = qp.get("statement") if "statement" in qp else None
+        push = qp.get("push", "1") not in ("0", "false", "False")
+        force = qp.get("force", "0") in ("1", "true", "True")
+        return JSONResponse(rounds.preflight(viewer.root, statement=statement, push=push, force=force, step=step))
 
     def clean(request: Request, b: dict):
         return JSONResponse(viewer.clean())
+
+    def original(request: Request, b: dict):
+        return JSONResponse(viewer.original())
+
+    def rounds_info(request: Request, b: dict):
+        root = viewer.root
+        rv = viewer.current()
+        branch = gitutil.current_branch(root)
+        has_remote = gitutil.has_remote(root)
+        on_github = has_remote and rounds._on_github(root)
+        gh = rounds._gh()
+        cur_as = None
+        if (root / config.AS_FILE).exists():
+            try:
+                cur_as = json.loads((root / config.AS_FILE).read_text()).get("name")
+            except (OSError, ValueError):
+                cur_as = None
+        default_id = None
+        try:
+            me_default = config.identity(None)
+            default_id = {
+                "name": me_default.name,
+                "initials": me_default.initials,
+                "statement": config.default_statement(me_default),
+            }
+        except ScrivError:
+            pass
+        dirty = [p for p in gitutil.dirty_paths(root) if not review.is_managed(p)]
+        return JSONResponse({
+            "branch": branch,
+            "branches": rounds.branches(root),
+            "rounds": rounds.list_rounds(root),
+            "current": rv.rec["round"] if rv else None,
+            "mode": viewer.mode(rv),
+            "rev": rv.rev() if rv else None,
+            "has_remote": has_remote,
+            "github": bool(on_github),
+            "gh": gh,
+            "identity": default_id,
+            "acting_as": cur_as,
+            "env_as": os.environ.get("SCRIVMARK_AS") or None,
+            "dirty": dirty[:10],
+            "dirty_count": len(dirty),
+        })
+
+    def round_start(request: Request, b: dict):
+        author_branch = (b.get("author_branch") or "").strip() or None
+        statement = (b.get("statement") or "").strip() or None
+        rv = rounds.start(viewer.root, author_branch=author_branch, statement=statement)
+        return JSONResponse({"round": rv.id, "branch": f"{review.BRANCH_PREFIX}{rv.id}", "status": rv.status})
+
+    def round_open(request: Request, b: dict):
+        rid = (b.get("round") or "").strip()
+        if not rid:
+            raise ScrivError("Name the round to open.")
+        claim = bool(b.get("claim"))
+        if "as_name" in b:
+            name = (b.get("as_name") or "").strip()
+            config.acting_as(viewer.root, name or None)
+            if name:
+                claim = True
+        return JSONResponse(rounds.open_round(viewer.root, rid, claim=claim))
+
+    def round_return(request: Request, b: dict):
+        rv = viewer.need()
+        if rv.rev() != b.get("rev"):
+            raise StaleRevision("The round changed before you returned it; please review the updated state and try again.")
+        push = bool(b.get("push", True))
+        stmt = b.get("statement")
+        if stmt is not None:
+            stmt = str(stmt)
+        return JSONResponse(rounds.return_round(viewer.root, push=push, statement=stmt))
+
+    def round_respond(request: Request, b: dict):
+        rv = viewer.need()
+        if rv.rev() != b.get("rev"):
+            raise StaleRevision("The round changed before you responded; please review the updated state and try again.")
+        push = bool(b.get("push", True))
+        return JSONResponse(rounds.respond(viewer.root, push=push))
+
+    def round_close(request: Request, b: dict):
+        rv = viewer.need()
+        if rv.rev() != b.get("rev"):
+            raise StaleRevision("The round changed before you closed it; please review the updated state and try again.")
+        force = bool(b.get("force", False))
+        push = bool(b.get("push", True))
+        return JSONResponse(rounds.close_round(viewer.root, force=force, push=push))
+
+    def round_abandon(request: Request, b: dict):
+        rv = viewer.need()
+        if rv.rev() != b.get("rev"):
+            raise StaleRevision("The round changed before you abandoned it; please review the updated state and try again.")
+        force = bool(b.get("force", False))
+        return JSONResponse(rounds.abandon(viewer.root, force=force))
+
+    def round_request(request: Request, b: dict):
+        name = (b.get("reviewer") or "").strip()
+        if not name:
+            raise ScrivError("Enter the reviewer's name.")
+        initials = (b.get("initials") or "").strip() or config.initials_of(name)
+        gh_user = (b.get("github") or "").strip() or None
+        author_branch = (b.get("author_branch") or "").strip() or None
+        rv = rounds.request(viewer.root, name, initials, gh_user, author_branch=author_branch)
+        return JSONResponse({"round": rv.id, "reviewer": name, "initials": initials, "status": rv.status})
+
+    def round_act_as(request: Request, b: dict):
+        if env_as := os.environ.get("SCRIVMARK_AS"):
+            raise ScrivError(f"SCRIVMARK_AS={env_as!r} is set in the environment and overrides switching persona here.")
+        name = (b.get("name") or "").strip()
+        config.acting_as(viewer.root, name or None)
+        rv = viewer.current()
+        if (rv and rv.status == "returned" and rv.rec["round"]["author"] is None
+                and not review.other_side(rv.rec, review.me(viewer.root))
+                and not [p for p in gitutil.dirty_paths(viewer.root) if not review.is_managed(p)]):
+            rounds.open_round(viewer.root, rv.id)
+        return JSONResponse({"acting_as": name or None, "me": review.me(viewer.root)})
+
+    def round_checkout(request: Request, b: dict):
+        branch = (b.get("branch") or "").strip()
+        if not branch:
+            raise ScrivError("Name the branch to switch to.")
+        return JSONResponse(rounds.checkout_branch(viewer.root, branch))
+
+    def round_fetch(request: Request, b: dict):
+        return JSONResponse(rounds.fetch_round(viewer.root))
 
     def state(request: Request, b: dict):
         return JSONResponse(viewer.state())
@@ -573,9 +745,21 @@ def build_app(viewer: Viewer) -> Starlette:
         Route("/scrv-tikz/{name}", tikz_svg),
         Route("/api/state", guard(state)),
         Route("/api/clean", guard(clean)),
+        Route("/api/original", guard(original)),
+        Route("/api/rounds", guard(rounds_info)),
         Route("/api/preflight", guard(preflight)),
         Route("/api/summary", guard(summary)),
         Route("/api/events", guard(events)),
+        Route("/api/round/start", guard(round_start, True), methods=["POST"]),
+        Route("/api/round/open", guard(round_open, True), methods=["POST"]),
+        Route("/api/round/return", guard(round_return, True), methods=["POST"]),
+        Route("/api/round/respond", guard(round_respond, True), methods=["POST"]),
+        Route("/api/round/close", guard(round_close, True), methods=["POST"]),
+        Route("/api/round/abandon", guard(round_abandon, True), methods=["POST"]),
+        Route("/api/round/request", guard(round_request, True), methods=["POST"]),
+        Route("/api/round/act-as", guard(round_act_as, True), methods=["POST"]),
+        Route("/api/round/checkout", guard(round_checkout, True), methods=["POST"]),
+        Route("/api/round/fetch", guard(round_fetch, True), methods=["POST"]),
         Route("/api/source", guard(source_get)),
         Route("/api/source", guard(source_put, True), methods=["POST"]),
         Route("/api/comment", guard(comment, True), methods=["POST"]),

@@ -141,9 +141,13 @@ def start(root: Path, author_branch: str | None = None, statement: str | None = 
                          "Check out the author's branch (or name it with --author-branch) first.")
     if branch.startswith(BRANCH_PREFIX):
         raise ScrivError(f"{branch} is already a review branch; check out the author's branch first.")
+    cur_branch = gitutil.current_branch(root)
+    cur_tip = gitutil.rev(root, "HEAD") if cur_branch.startswith(BRANCH_PREFIX) else None
     base = gitutil.rev(root, f"refs/heads/{branch}")
     rid = _new_id(root, me.initials)
     gitutil.git(root, "checkout", "-q", "-b", f"{BRANCH_PREFIX}{rid}", base)
+    if cur_tip:
+        _restore_config(root, cur_tip)
     stmt = statement or config.default_statement(me)
     rec = record.blank(rid, {"name": me.name, "initials": me.initials}, branch, base, stmt)
     record.save(root, rec)
@@ -153,8 +157,9 @@ def start(root: Path, author_branch: str | None = None, statement: str | None = 
     return Review(root, rec, ms)
 
 
-def request(root: Path, reviewer_name: str, reviewer_initials: str, github_user: str | None = None) -> Review:
-    rv = start(root, reviewer=config.Identity(reviewer_name, reviewer_initials),
+def request(root: Path, reviewer_name: str, reviewer_initials: str, github_user: str | None = None,
+            author_branch: str | None = None) -> Review:
+    rv = start(root, author_branch=author_branch, reviewer=config.Identity(reviewer_name, reviewer_initials),
                statement=f"Review requested from {reviewer_name}.")
     if gitutil.has_remote(root):
         gitutil.git(root, "push", "-q", "-u", "origin", f"{BRANCH_PREFIX}{rv.id}")
@@ -584,6 +589,46 @@ def list_rounds(root: Path) -> list[dict]:
     return out
 
 
+def branches(root: Path) -> list[str]:
+    """Local non-review branches that a new review round can start from."""
+    all_b = gitutil.git(root, "for-each-ref", "--format=%(refname:short)", "refs/heads/").splitlines()
+    return [b for b in all_b if b and not b.startswith(BRANCH_PREFIX)]
+
+
+def checkout_branch(root: Path, branch: str) -> dict:
+    """Switch to a local non-review branch cleanly (refuses with uncommitted work)."""
+    if branch.startswith(BRANCH_PREFIX) or not gitutil.ok(root, "rev-parse", "--verify", "-q", f"refs/heads/{branch}"):
+        raise ScrivError(f"{branch!r} is not a local author branch.")
+    cur = gitutil.current_branch(root)
+    if cur == branch:
+        return {"branch": branch, "switched": False}
+    _require_clean(root, f"switch to {branch}")
+    tip = gitutil.rev(root, "HEAD")
+    gitutil.git(root, "checkout", "-q", branch)
+    if cur.startswith(BRANCH_PREFIX):
+        _restore_config(root, tip)
+    return {"branch": branch, "switched": True}
+
+
+def fetch_round(root: Path) -> dict:
+    """Fetch from origin and fast-forward the active review branch if origin is ahead."""
+    if not gitutil.has_remote(root):
+        return {"fetched": False, "updated": False, "message": "No git remote named origin is configured."}
+    gitutil.git(root, "fetch", "-q", "--tags", "origin")
+    cur = gitutil.current_branch(root)
+    remote = f"origin/{cur}"
+    updated = False
+    if cur.startswith(BRANCH_PREFIX) and gitutil.ok(root, "rev-parse", "--verify", "-q", remote) \
+            and not gitutil.ok(root, "merge-base", "--is-ancestor", remote, "HEAD"):
+        _require_clean(root, "pull updates from origin")
+        proc = subprocess.run(["git", "merge", "-q", "--ff-only", remote], cwd=root, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise ScrivError(f"This branch and {remote} have diverged; settle it with git first.\n{proc.stderr}")
+        updated = True
+    return {"fetched": True, "updated": updated,
+            "message": "Pulled updates from origin." if updated else "Fetched from origin; already up to date."}
+
+
 # ---------------------------------------------------------------- preview
 
 
@@ -617,7 +662,8 @@ def _working_tree(root: Path) -> str:
 def _publication(root: Path, rv: Review, branch: str) -> dict:
     remote = gitutil.has_remote(root)
     on_github = remote and _on_github(root)
-    pub = {"remote": gitutil.git(root, "remote", "get-url", "origin").strip() if remote else None,
+    pub = {"has_remote": bool(remote),
+           "remote": gitutil.git(root, "remote", "get-url", "origin").strip() if remote else None,
            "branch": branch, "github": bool(on_github), "gh": _gh(), "pr": None}
     if on_github and pub["gh"]:
         try:
@@ -652,7 +698,14 @@ def preflight(root: Path, round_id: str | None = None, statement: str | None = N
     if rv.status == "closed":
         return {**base, "transition": None, "ready": False, "checks": [], "blockers": [],
                 "notes": ["closed"], "will": []}
-    if rv.status == "open":
+    if rv.status == "open" and step == "abandon":
+        out = _preflight_abandon(root, rv)
+        if force:
+            for c in out["checks"]:
+                if not c["ok"] and c.get("forceable"):
+                    c["ok"] = True
+                    out["notes"].append(f"--force sets them aside anyway (tagged so git can recover them): {c['text']}")
+    elif rv.status == "open":
         out = _preflight_return(root, rv, statement, push, agent)
     elif rv.status == "returned" and step == "respond":
         out = _preflight_respond(root, rv, push)
@@ -670,6 +723,30 @@ def preflight(root: Path, round_id: str | None = None, statement: str | None = N
     out["blockers"] = [{k: v for k, v in c.items() if k != "ok"} for c in out["checks"] if not c["ok"]]
     out["ready"] = not out["blockers"]
     return {**base, **out}
+
+
+def _preflight_abandon(root: Path, rv: Review) -> dict:
+    rnd = rv.rec["round"]
+    edited = sorted({e[1] for e in gitutil.name_status(root, rnd["base"], _working_tree(root))
+                     if not is_managed(e[1])})
+    kept, left = len(rv.rec["threads"]), len(drafts(rv))
+    checks = [
+        _check("work", not (kept or edited),
+               f"Round holds {kept} kept comment(s) and edits to {len(edited)} file(s)"
+               if (kept or edited) else "No kept comments or manuscript edits",
+               forceable=True, threads=kept, files=edited),
+    ]
+    notes = []
+    if left:
+        notes.append(f"{left} pending agent draft(s) will be discarded")
+    if gitutil.ok(root, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{BRANCH_PREFIX}{rv.id}"):
+        notes.append(f"origin/{BRANCH_PREFIX}{rv.id} exists on origin and will not be deleted automatically")
+    will = [
+        f"Commit current state and tag scrivmark/{rv.id}/abandoned (recoverable via git)",
+        f"Switch back to {rnd['author_branch']} and delete local branch {BRANCH_PREFIX}{rv.id}",
+    ]
+    return {"transition": "abandon", "checks": checks, "notes": notes, "will": will,
+            "threads": kept, "drafts": left, "files": edited}
 
 
 def _preflight_return(root: Path, rv: Review, restated: str | None = None, push: bool = True,

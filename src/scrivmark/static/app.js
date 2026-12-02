@@ -1,6 +1,18 @@
 "use strict";
 
-const S = { st: null, key: null, editing: null, active: null, cur: -1, selPosted: false, compose: {}, open: new Set(), popDraft: null, edits: {} };
+const S = { st: null, key: null, editing: null, active: null, cur: -1, selPosted: false, compose: {}, open: new Set(), popDraft: null, edits: {}, markup: "all", orig: null };
+const F = { open: false, resolved: true, notes: true };
+try {
+  F.resolved = localStorage.getItem("scrivmark-show-resolved") !== "off";
+  F.notes = localStorage.getItem("scrivmark-show-notes") !== "off";
+} catch { /* ignore */ }
+const MODES = ["reviewer", "author", "signoff", "waiting", "read", "closed"];
+function syncBodyClasses() {
+  for (const m of MODES) document.body.classList.toggle(m, !!S.st && S.st.mode === m);
+  document.body.classList.toggle("queue-open", Q.open);
+  document.body.classList.toggle("hide-resolved", !F.resolved);
+  document.body.classList.toggle("hide-notes", !F.notes);
+}
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const doc = $("#doc"), margin = $("#margin"), tool = $("#tool"), pop = $("#pop");
@@ -190,15 +202,65 @@ let autoNext = false;
 try { autoNext = localStorage.getItem("scrivmark-autonext") === "on"; } catch { autoNext = false; }
 
 function setMarkup(val) {
-  const v = ["all", "simple", "none"].includes(val) ? val : "all";
+  const v = ["all", "simple", "none", "original"].includes(val) ? val : "all";
+  if (v === "original" && S.editing) {
+    notice("Finish or cancel your current edit before switching to Original.", 5000);
+    const sel = $("#markup");
+    if (sel) sel.value = S.markup;
+    return;
+  }
+  const wasOrig = S.markup === "original";
+  S.markup = v;
   document.body.dataset.markup = v;
   const sel = $("#markup");
   if (sel && sel.value !== v) sel.value = v;
-  try { localStorage.setItem("scrivmark-markup", v); } catch { /* ignore */ }
+  if (v !== "original") {
+    try { localStorage.setItem("scrivmark-markup", v); } catch { /* ignore */ }
+  }
+  if (v === "original") {
+    closePop();
+    tool.hidden = true;
+    if (S.st) showOriginal();
+    return;
+  }
+  if (wasOrig && S.st) {
+    if (S.origNotice) { S.origNotice = false; notice(""); }
+    draw();
+    return;
+  }
   if (S.st) requestAnimationFrame(() => layoutMargin());
 }
 try { setMarkup(localStorage.getItem("scrivmark-markup") || "all"); } catch { setMarkup("all"); }
 $("#markup").addEventListener("change", e => setMarkup(e.target.value));
+
+async function showOriginal() {
+  if (!S.st) return;
+  let orig;
+  try { orig = await api("/api/original", undefined, "Loading original manuscript…"); }
+  catch (e) { fail(e); setMarkup("all"); return; }
+  if (S.markup !== "original") return;
+  S.orig = orig;
+  doc.innerHTML = orig.html;
+  margin.replaceChildren();
+  $("#hint").hidden = true;
+  $("#files").hidden = true;
+  $("#statement").hidden = true;
+  for (const img of $$("img", doc)) {
+    img.classList.add("zoomable");
+    img.title = "Click to zoom";
+    img.addEventListener("click", e => { e.stopPropagation(); openZoom(img); });
+  }
+  for (const a of $$('a[href^="#ref-"]', doc)) {
+    const ref = document.getElementById(a.getAttribute("href").slice(1));
+    if (ref) a.title = ref.textContent.trim().replace(/\s+/g, " ");
+  }
+  S.origNotice = true;
+  const desc = orig.round
+    ? `Showing the original manuscript before round ${orig.round} (${(orig.base || "").slice(0, 7)}) — read-only.`
+    : "Showing the original manuscript (no active review round) — read-only.";
+  notice(desc, 0, { label: "Back to All markup", run: () => setMarkup("all") });
+  if (F.open) buildOutline();
+}
 
 function canApplyDraft(d) {
   return d.wording !== null && !!d.line && d.where && d.where.state === "ok"
@@ -244,15 +306,21 @@ function liveEditCount() {
 
 function draw() {
   const st = S.st;
-  document.body.className = st.mode;
+  syncBodyClasses();
   $("#mode").textContent = MODE[st.mode];
   $("#mode").className = `badge ${st.mode}`;
   const r = st.round;
   const who = st.me ? ` · you are ${st.me}` : "";
   $("#roundid").textContent = r ? `${r.id} · ${st.mode === "author" ? "from " + r.reviewer.name : "reviewing " + r.author_branch}${who}` : st.branch;
+  if (S.markup === "original") {
+    drawCounts();
+    showOriginal();
+    return;
+  }
+  if (S.origNotice) { S.origNotice = false; notice(""); }
   const stmt = $("#statement");
   stmt.hidden = !(r && st.mode !== "reviewer");
-  if (S.waitNotice && st.mode !== "waiting") { S.waitNotice = false; notice(""); }
+  if (S.waitNotice && st.mode !== "waiting" && st.mode !== "read") { S.waitNotice = false; notice(""); }
   if (r) stmt.textContent = r.statement;
   doc.innerHTML = st.html;
   if (canDecide() && pending().length) doc.append(changesBulkBar(pending(), st.mode));
@@ -260,13 +328,17 @@ function draw() {
   decorate();
   drawOther();
   drawCounts();
-  if (st.mode === "read") notice("Reading only. Start a review with `scrivmark start`, or open one with `scrivmark open <round>`.");
-  else if (st.mode === "waiting") {
+  if (st.mode === "read") {
     S.waitNotice = true;
-    notice(`${WAITING[r.status] || "Not your turn."} This page is read-only and updates when the round comes back to you.`);
+    notice(`Reading only on branch ${st.branch}.`, 0, { label: "Start or open a round…", run: () => openRoundBox() });
+  } else if (st.mode === "waiting") {
+    S.waitNotice = true;
+    notice(`${WAITING[r.status] || "Not your turn."} This page is read-only and updates when the round comes back to you.`, 0,
+      { label: "Manage rounds / persona…", run: () => openRoundBox() });
   } else if (st.warnings.length) notice("pandoc: " + st.warnings.join(" "), 10000);
   requestAnimationFrame(() => {
     buildMargin();
+    if (F.open) buildOutline();
     if (Q.open) { drawQueue(); queueStatus(); }
     if (S.advanceNext) {
       S.advanceNext = false;
@@ -307,11 +379,14 @@ function drawCounts() {
         el("span", { class: "hint-acts" },
           el("button", { class: "primary", onclick: ev => decideAll("accept", p, shown, ev.currentTarget) }, `Accept all ${p}`),
           el("button", { class: "danger", onclick: ev => decideAll("reject", p, shown, ev.currentTarget) }, `Reject all ${p}`),
-          acc ? el("button", { onclick: () => undo("all") }, `Undo accepted (${acc})`) : null)));
+          acc ? el("button", { onclick: () => undo("all") }, `Undo accepted (${acc})`) : null,
+          !st.drafts.length ? el("button", { onclick: () => openPreflight("return") }, "Return review…") : null)));
     } else if (acc) {
       rows.push(el("div", { class: "hint-row" },
         el("span", { class: "hint-text" }, `${acc} accepted edit${acc === 1 ? "" : "s"} hidden from redline (still included when you return the round).`),
-        el("span", { class: "hint-acts" }, el("button", { onclick: () => undo("all") }, `Undo accepted (${acc})`))));
+        el("span", { class: "hint-acts" },
+          el("button", { onclick: () => undo("all") }, `Undo accepted (${acc})`),
+          !st.drafts.length ? el("button", { class: "primary", onclick: () => openPreflight("return") }, "Return review…") : null)));
     }
     if (st.drafts.length) {
       const dp = draftPlan(st.drafts);
@@ -325,7 +400,9 @@ function drawCounts() {
         el("span", { class: "hint-acts" }, ...draftBulkButtons(st.drafts, shown))));
     } else if (!p && !acc) {
       rows.push(el("div", { class: "hint-row" },
-        el("span", { class: "hint-text" }, "All edits and comments are live on this review branch. When you have finished, run `scrivmark return` to hand the review back.")));
+        el("span", { class: "hint-text" }, "All edits and comments are live on this review branch. Ready to hand the review back?"),
+        el("span", { class: "hint-acts" },
+          el("button", { class: "primary", onclick: () => openPreflight("return") }, "Return review…"))));
     }
   } else if (st.mode === "author" && p) {
     rows.push(el("div", { class: "hint-row" },
@@ -335,10 +412,22 @@ function drawCounts() {
         el("button", { class: "danger", onclick: ev => decideAll("reject", p, shown, ev.currentTarget) }, `Reject all ${p}`))));
   } else if (st.mode === "author" && !open) {
     rows.push(el("div", { class: "hint-row" },
-      el("span", { class: "hint-text" }, "Everything is decided. Run `scrivmark close` to merge the review, or `scrivmark respond` to hand it back for sign-off.")));
+      el("span", { class: "hint-text" }, "Everything is decided. Merge the review into the author branch, or send it back to the reviewer for sign-off."),
+      el("span", { class: "hint-acts" },
+        el("button", { class: "primary", onclick: () => openPreflight("close") }, "Close & merge…"),
+        el("button", { onclick: () => openPreflight("respond") }, "Send back for sign-off…"))));
+  } else if (st.mode === "author") {
+    rows.push(el("div", { class: "hint-row" },
+      el("span", { class: "hint-text" }, `All tracked changes are decided (${open} comment${open === 1 ? "" : "s"} still open).`),
+      el("span", { class: "hint-acts" },
+        el("button", { class: "primary", onclick: () => openPreflight("respond") }, "Send back for sign-off…"),
+        el("button", { onclick: () => openPreflight("close") }, "Close & merge…"))));
   } else if (st.mode === "signoff") {
     rows.push(el("div", { class: "hint-row" },
-      el("span", { class: "hint-text" }, "Reply, resolve or reopen comments, and contest any decision from Items. Then run `scrivmark close`, or `scrivmark return` to send it back to the authors.")));
+      el("span", { class: "hint-text" }, "Reply, resolve or reopen comments, and contest any decision from Items. Then close & merge, or send back to the authors."),
+      el("span", { class: "hint-acts" },
+        el("button", { class: "primary", onclick: () => openPreflight("close") }, "Close & merge…"),
+        el("button", { onclick: () => openPreflight("return") }, "Send back to authors…"))));
   }
   hint.replaceChildren(...rows);
   hint.hidden = !rows.length;
@@ -588,8 +677,11 @@ function toggleFold(id) {
 }
 
 function layoutMargin() {
-  const cards = $$(".card", margin);
-  if (!cards.length || getComputedStyle(cards[0]).position !== "absolute") return;
+  const cards = $$(".card", margin).filter(c => getComputedStyle(c).display !== "none");
+  if (!cards.length || getComputedStyle(cards[0]).position !== "absolute") {
+    margin.style.minHeight = "";
+    return;
+  }
   const top0 = margin.getBoundingClientRect().top;
   const all = [...S.st.threads, ...S.st.drafts, ...S.st.asks];
   const placed = cards.map(c => {
@@ -1129,7 +1221,7 @@ document.addEventListener("selectionchange", () => {
 });
 
 async function onSelection() {
-  if (!S.st || !S.st.round || readonly() || S.editing) return;
+  if (!S.st || !S.st.round || readonly() || S.editing || S.markup === "original") return;
   const s = currentSelection();
   if (!s) {
     tool.hidden = true;
@@ -1435,9 +1527,10 @@ function contestRow(it) {
 
 function toggleQueue(open = !Q.open) {
   Q.open = open;
+  if (open && F.open) toggleOutline(false);
   $("#queue").hidden = !open;
   $("#queuebtn").setAttribute("aria-expanded", String(open));
-  document.body.classList.toggle("queue-open", open);
+  syncBodyClasses();
   if (open) { drawQueue(); queueStatus(); }
 }
 
@@ -1463,6 +1556,336 @@ $("#qdone").onchange = e => {
   try { localStorage.setItem("scrivmark-qdone", Q.done ? "on" : "off"); } catch { /* ignore */ }
   drawQueue();
 };
+
+// ------------------------------------------------------------------ display & outline
+
+$("#f-resolved").checked = F.resolved;
+$("#f-notes").checked = F.notes;
+syncBodyClasses();
+
+$("#f-resolved").onchange = e => {
+  F.resolved = e.target.checked;
+  try { localStorage.setItem("scrivmark-show-resolved", F.resolved ? "on" : "off"); } catch { /* ignore */ }
+  syncBodyClasses();
+  if (S.st) requestAnimationFrame(() => layoutMargin());
+};
+$("#f-notes").onchange = e => {
+  F.notes = e.target.checked;
+  try { localStorage.setItem("scrivmark-show-notes", F.notes ? "on" : "off"); } catch { /* ignore */ }
+  syncBodyClasses();
+  if (S.st) requestAnimationFrame(() => layoutMargin());
+};
+
+function buildOutline() {
+  const list = $("#outlinelist");
+  const heads = $$("h1, h2, h3", doc).filter(h => !h.closest(".scrv-old, .scrv-del"));
+  const files = new Set($$(".scrv-b[data-file]:not(.scrv-ref)", doc).map(b => b.dataset.file));
+  const multi = files.size > 1;
+  const rows = [];
+  let lastFile = null;
+  for (const h of heads) {
+    const blk = h.closest(".scrv-b");
+    const file = blk && blk.dataset.file;
+    if (multi && file && file !== lastFile) {
+      lastFile = file;
+      rows.push(el("li", { class: "ol-file" }, file));
+    }
+    const text = h.textContent.replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    rows.push(el("li", { class: `ol-${h.tagName.toLowerCase()}` },
+      el("button", { title: text, onclick: () => {
+        h.scrollIntoView({ block: "start", behavior: "smooth" });
+        const target = blk || h;
+        target.classList.remove("flash");
+        void target.offsetWidth;
+        target.classList.add("flash");
+        toggleOutline(false);
+      } }, text)));
+  }
+  list.replaceChildren(...(rows.length ? rows : [el("li", { class: "muted small", style: "padding: 6px 8px" }, "No section headings in this manuscript.")]));
+}
+
+function toggleOutline(open = !F.open) {
+  F.open = open;
+  if (open && Q.open) toggleQueue(false);
+  $("#outline").hidden = !open;
+  $("#outlinebtn").setAttribute("aria-expanded", String(open));
+  if (open) buildOutline();
+}
+
+$("#outlinebtn").onclick = e => { e.stopPropagation(); toggleOutline(); };
+$("#olclose").onclick = () => toggleOutline(false);
+document.addEventListener("click", e => {
+  if (F.open && !$("#outline").contains(e.target) && !$("#outlinebtn").contains(e.target)) toggleOutline(false);
+});
+
+// ------------------------------------------------------------------ round lifecycle GUI
+
+const roundbox = $("#roundbox"), preflightbox = $("#preflightbox");
+
+for (const dlg of [roundbox, preflightbox]) {
+  dlg.addEventListener("click", e => { if (e.target === dlg) dlg.close(); });
+}
+for (const btn of $$("[data-close]")) {
+  btn.addEventListener("click", () => { const d = document.getElementById(btn.dataset.close); if (d && d.open) d.close(); });
+}
+
+$("#roundbtn").onclick = () => openRoundBox();
+
+async function openRoundBox() {
+  const body = $("#roundbody");
+  body.replaceChildren(el("p", { class: "loading" }, "Loading rounds…"));
+  if (!roundbox.open) roundbox.showModal();
+  let info;
+  try { info = await api("/api/rounds", undefined, "Loading rounds…"); }
+  catch (e) { body.replaceChildren(el("div", { class: "dlg-warn" }, e.message)); return; }
+  renderRoundBox(info);
+}
+
+function renderRoundBox(info) {
+  const body = $("#roundbody");
+  const cur = info.current;
+  const mode = info.mode;
+  const sections = [];
+
+  // 1. Current round & direct actions
+  const curActs = [];
+  if (mode === "reviewer") {
+    curActs.push(
+      el("button", { class: "primary", onclick: () => openPreflight("return", info) }, "Return review…"),
+      el("button", { class: "danger", onclick: () => openPreflight("abandon", info) }, "Abandon round…"),
+    );
+  } else if (mode === "author") {
+    curActs.push(
+      el("button", { class: "primary", onclick: () => openPreflight("close", info) }, "Close & merge…"),
+      el("button", { onclick: () => openPreflight("respond", info) }, "Send back for sign-off…"),
+    );
+  } else if (mode === "signoff") {
+    curActs.push(
+      el("button", { class: "primary", onclick: () => openPreflight("close", info) }, "Close & merge…"),
+      el("button", { onclick: () => openPreflight("return", info) }, "Send back to authors…"),
+    );
+  }
+  if (info.has_remote) {
+    curActs.push(el("button", { class: mode === "waiting" ? "primary" : "", onclick: ev => runRoundAction("/api/round/fetch", {}, ev.currentTarget, "Fetching…", r => r.message) }, "Fetch from origin"));
+  }
+  if (cur && cur.author_branch && info.branches.includes(cur.author_branch)) {
+    curActs.push(el("button", { onclick: ev => runRoundAction("/api/round/checkout", { branch: cur.author_branch }, ev.currentTarget, "Switching…", () => `Switched to ${cur.author_branch}.`) }, `Switch to ${cur.author_branch}`));
+  }
+  const curSummary = cur
+    ? `${cur.id} · ${cur.status} · base branch ${cur.author_branch} · reviewer ${cur.reviewer.name}${cur.author ? ` · author ${cur.author.name}` : ""}`
+    : `On branch ${info.branch} (no active review round).`;
+  sections.push(el("section", { class: "dlg-sec" },
+    el("h3", {}, "Current status"),
+    el("div", { class: "dlg-row" },
+      el("span", { class: `badge ${mode}` }, MODE[mode] || mode),
+      el("span", {}, curSummary)),
+    info.dirty_count
+      ? el("div", { class: "dlg-warn" }, `${info.dirty_count} uncommitted file${info.dirty_count === 1 ? "" : "s"} in working tree: ${info.dirty.join(", ")}.`)
+      : null,
+    mode === "waiting"
+      ? el("div", { class: "muted small" }, `${WAITING[cur.status] || "Waiting on the other side."} Working solo or playing both sides? Switch persona below.`)
+      : null,
+    curActs.length ? el("div", { class: "dlg-acts" }, ...curActs) : null));
+
+  // 2. Start a new review round (+ Request review)
+  const brSel = el("select", { "aria-label": "Author branch" },
+    ...(info.branches.length ? info.branches : [info.branch]).map(b => el("option", { value: b }, b)));
+  const prefBranch = (cur && info.branches.includes(cur.author_branch) && cur.author_branch)
+    || (info.branches.includes(info.branch) && info.branch)
+    || (info.branches.includes("main") && "main")
+    || info.branches[0] || info.branch;
+  brSel.value = prefBranch;
+  const stmtIn = el("input", { type: "text", class: "dlg-input", placeholder: "Review statement (e.g. Reviewed by…)",
+    value: (info.identity && info.identity.statement) || "" });
+  const reqName = el("input", { type: "text", class: "dlg-input", placeholder: "Reviewer full name" });
+  const reqInit = el("input", { type: "text", class: "dlg-input", placeholder: "Initials (optional)" });
+  const reqGh = el("input", { type: "text", class: "dlg-input", placeholder: "GitHub handle (optional)" });
+  sections.push(el("section", { class: "dlg-sec" },
+    el("h3", {}, "Start a new review round"),
+    el("div", { class: "dlg-form" },
+      el("label", {}, "Base branch"), brSel,
+      el("label", {}, "Statement"), stmtIn),
+    el("div", { class: "dlg-acts" },
+      el("button", { class: mode === "read" || mode === "closed" ? "primary" : "",
+        onclick: ev => runRoundAction("/api/round/start", { author_branch: brSel.value, statement: stmtIn.value },
+          ev.currentTarget, "Starting round…", r => `Started review round ${r.round}.`) }, "Start review round")),
+    el("details", { class: "dlg-details" },
+      el("summary", {}, "Request a review from someone else…"),
+      el("div", { class: "dlg-form" },
+        el("label", {}, "Reviewer"), reqName,
+        el("label", {}, "Initials"), reqInit,
+        info.github ? el("label", {}, "GitHub") : null, info.github ? reqGh : null),
+      el("div", { class: "dlg-acts", style: "margin-top: 8px" },
+        el("button", { onclick: ev => {
+          if (!reqName.value.trim()) { notice("Enter the reviewer's name.", 5000); reqName.focus(); return; }
+          runRoundAction("/api/round/request", {
+            reviewer: reqName.value.trim(), initials: reqInit.value.trim() || undefined,
+            github: reqGh.value.trim() || undefined, author_branch: brSel.value,
+          }, ev.currentTarget, "Creating request…", r => `Requested review round ${r.round} from ${r.reviewer}.`);
+        } }, "Create review request")))));
+
+  // 3. All rounds
+  if (info.rounds.length) {
+    const items = [...info.rounds].reverse().map(r => {
+      const isCur = cur && cur.id === r.id;
+      return el("li", { class: isCur ? "is-cur" : "" },
+        el("span", { class: "r-id" }, r.id),
+        el("span", { class: `pill ${r.status}` }, r.status),
+        el("span", { class: "r-meta", title: r.where }, r.where),
+        isCur ? el("span", { class: "muted small" }, "Current")
+          : el("button", { onclick: ev => runRoundAction("/api/round/open", { round: r.id }, ev.currentTarget, "Opening…",
+              res => `Opened round ${res.round} (${res.status}).`) }, "Open"));
+    });
+    sections.push(el("section", { class: "dlg-sec" },
+      el("h3", {}, `All rounds (${info.rounds.length})`),
+      el("ul", { class: "dlg-list" }, ...items)));
+  }
+
+  // 4. Act as (persona)
+  const asIn = el("input", { type: "text", class: "dlg-input", placeholder: "Name to act as (e.g. Sam Student)", value: info.acting_as || "" });
+  const defaultLabel = info.identity ? `${info.identity.name} (${info.identity.initials})` : "not configured";
+  sections.push(el("section", { class: "dlg-sec" },
+    el("h3", {}, "Identity & persona"),
+    el("div", { class: "muted small" },
+      `Default identity: ${defaultLabel}.` + (info.acting_as ? ` Currently acting as ${info.acting_as}.` : "")
+      + (info.env_as ? ` SCRIVMARK_AS=${info.env_as} overrides this in the environment.` : "")),
+    el("div", { class: "dlg-row" },
+      el("div", { style: "flex: 1 1 200px" }, asIn),
+      el("button", { onclick: ev => {
+        if (!asIn.value.trim()) { notice("Enter a name to switch persona, or click Reset.", 5000); asIn.focus(); return; }
+        runRoundAction("/api/round/act-as", { name: asIn.value.trim() }, ev.currentTarget, "Switching…",
+          r => `Now acting as ${r.me}.`, true);
+      } }, "Switch persona"),
+      info.acting_as ? el("button", { onclick: ev => runRoundAction("/api/round/act-as", { name: "" }, ev.currentTarget, "Resetting…",
+        r => `Reset identity to ${r.me}.`, true) }, "Reset") : null)));
+
+  body.replaceChildren(...sections);
+}
+
+async function runRoundAction(endpoint, payload, btn, busyLabel, successMsg, keepOpen = false) {
+  const oldText = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = busyLabel; }
+  try {
+    const res = await api(endpoint, payload, busyLabel);
+    if (!keepOpen) {
+      if (preflightbox.open) preflightbox.close();
+      if (roundbox.open) roundbox.close();
+    }
+    await load(true);
+    if (keepOpen && roundbox.open) openRoundBox();
+    const msg = typeof successMsg === "function" ? successMsg(res) : successMsg;
+    if (msg) notice(msg, 8000);
+  } catch (e) {
+    fail(e);
+  } finally {
+    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = oldText; }
+  }
+}
+
+const PF_META = {
+  return: { title: "Return review", endpoint: "/api/round/return", verb: "Return review", busy: "Returning review…", cls: "primary", push: true },
+  sendback: { title: "Send back to authors", endpoint: "/api/round/return", verb: "Send back to authors", busy: "Sending back…", cls: "primary", push: true },
+  respond: { title: "Send back for sign-off", endpoint: "/api/round/respond", verb: "Send back for sign-off", busy: "Sending for sign-off…", cls: "primary", push: true },
+  close: { title: "Close & merge round", endpoint: "/api/round/close", verb: "Close & merge", busy: "Closing & merging…", cls: "primary", push: true },
+  abandon: { title: "Abandon review round", endpoint: "/api/round/abandon", verb: "Abandon round", busy: "Abandoning round…", cls: "danger", push: false },
+};
+
+async function openPreflight(step, cachedInfo = null) {
+  if (!S.st || !S.st.round) return;
+  const isSendBack = step === "return" && S.st.mode === "signoff";
+  const meta = PF_META[isSendBack ? "sendback" : step];
+  $("#pf-title").textContent = `${meta.title} — ${S.st.round.id}`;
+  const body = $("#pf-body");
+  body.replaceChildren(el("p", { class: "loading" }, "Checking round…"));
+  if (!preflightbox.open) preflightbox.showModal();
+  const state = {
+    step,
+    push: cachedInfo ? !!cachedInfo.has_remote : true,
+    force: false,
+    statement: S.st.mode === "reviewer" && step === "return" ? (S.st.round.statement || "") : null,
+  };
+
+  async function refresh() {
+    const qs = new URLSearchParams({ step: state.step, push: state.push ? "1" : "0", force: state.force ? "1" : "0" });
+    if (state.statement !== null) qs.set("statement", state.statement);
+    let pf;
+    try { pf = await api(`/api/preflight?${qs.toString()}`, undefined, "Checking round…"); }
+    catch (e) { body.replaceChildren(el("div", { class: "dlg-warn" }, e.message)); return; }
+    const pub = pf.publication || {};
+    const hasRemote = pub.has_remote !== undefined ? !!pub.has_remote : (!!pub.remote || (cachedInfo ? !!cachedInfo.has_remote : false));
+    const hasForceable = (pf.checks || []).some(c => c.forceable && (!c.ok || state.force));
+
+    const nodes = [];
+    if (state.statement !== null) {
+      const stIn = el("input", { type: "text", class: "dlg-input", value: state.statement, placeholder: "Review & AI disclosure statement" });
+      stIn.addEventListener("input", () => { state.statement = stIn.value; });
+      stIn.addEventListener("change", () => refresh());
+      nodes.push(el("div", { class: "dlg-sec" },
+        el("h3", {}, "Review statement (fixed on return)"),
+        stIn));
+    }
+
+    if ((pf.checks || []).length) {
+      nodes.push(el("div", { class: "dlg-sec" },
+        el("h3", {}, "Checks"),
+        el("ul", { class: "pf-checks" }, ...pf.checks.map(c =>
+          el("li", {}, el("span", { class: c.ok ? "pf-ok" : "pf-bad" }, c.ok ? "✓" : "✗"), el("span", {}, c.text))))));
+    }
+
+    if ((pf.notes || []).length) {
+      nodes.push(el("div", { class: "dlg-warn" }, ...pf.notes.map(n => el("div", {}, n))));
+    }
+
+    const opts = [];
+    if (meta.push) {
+      const pushChk = el("input", { type: "checkbox" });
+      pushChk.checked = hasRemote && state.push;
+      pushChk.disabled = !hasRemote;
+      pushChk.onchange = () => { state.push = pushChk.checked; refresh(); };
+      opts.push(el("label", { class: `pf-opt${hasRemote ? "" : " disabled"}` },
+        pushChk, hasRemote ? "Push to origin (and open/update GitHub PR if gh is available)" : "Push to origin (no remote configured)"));
+    }
+    if (hasForceable) {
+      const forceChk = el("input", { type: "checkbox" });
+      forceChk.checked = state.force;
+      forceChk.onchange = () => { state.force = forceChk.checked; refresh(); };
+      opts.push(el("label", { class: "pf-opt" }, forceChk,
+        step === "abandon"
+          ? "Force abandon anyway (commits and tags a recoverable snapshot)"
+          : "Force close anyway (recorded in the review record)"));
+    }
+    if (opts.length) nodes.push(el("div", { class: "dlg-sec" }, el("h3", {}, "Options"), ...opts));
+
+    if ((pf.will || []).length) {
+      nodes.push(el("div", { class: "dlg-sec" },
+        el("h3", {}, "This will"),
+        el("ul", { class: "pf-will" }, ...pf.will.map(w => el("li", {}, w)))));
+    }
+
+    const confirmBtn = el("button", { class: meta.cls, onclick: ev => {
+      const payload = { rev: S.st.rev };
+      if (meta.push) payload.push = hasRemote && state.push;
+      if (step === "close" || step === "abandon") payload.force = state.force;
+      if (state.statement !== null) payload.statement = state.statement;
+      runRoundAction(meta.endpoint, payload, ev.currentTarget, meta.busy, res => {
+        if (step === "return" && !isSendBack) return `Returned round ${res.round} (${res.changes} change${res.changes === 1 ? "" : "s"}, ${res.threads} comment${res.threads === 1 ? "" : "s"}).` + (res.pr ? " Pull request updated." : res.pr_error ? ` ${res.pr_error}` : "");
+        if (step === "return" && isSendBack) return `Sent round ${res.round} back to the authors.`;
+        if (step === "respond") return `Sent round ${res.round} back to the reviewer for sign-off.`;
+        if (step === "close") return `Closed round ${res.round} and merged into ${res.merged_into}.`;
+        if (step === "abandon") return `Abandoned round ${res.round} (recoverable at tag ${res.tag}).`;
+        return "Done.";
+      });
+    } }, meta.verb);
+    confirmBtn.disabled = !pf.ready;
+
+    nodes.push(el("div", { class: "dlg-acts end" },
+      el("button", { onclick: () => preflightbox.close() }, "Cancel"),
+      confirmBtn));
+    body.replaceChildren(...nodes);
+  }
+  await refresh();
+}
 
 // ------------------------------------------------------------------ reading tab
 
@@ -1493,12 +1916,18 @@ link.onmessage = e => {
 };
 
 document.addEventListener("keydown", e => {
-  if (e.target.closest("textarea, input") || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.target.closest("textarea, input, select") || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (roundbox.open || preflightbox.open || $("#helpbox").open || zoombox.open) return;
   if (e.key === "j") step(1);
   if (e.key === "k") step(-1);
   if (e.key === "?") $("#helpbox").showModal();
   if (e.key === "q") toggleQueue();
-  if (e.key === "Escape" && Q.open) toggleQueue(false);
+  if (e.key === "o") toggleOutline();
+  if (e.key === "r") openRoundBox();
+  if (e.key === "Escape") {
+    if (F.open) toggleOutline(false);
+    else if (Q.open) toggleQueue(false);
+  }
 });
 addEventListener("resize", () => S.st && layoutMargin());
 

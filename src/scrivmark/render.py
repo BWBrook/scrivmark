@@ -278,10 +278,13 @@ def _author_view(b: _Builder, pending: Pending, first: bool) -> None:
 
 
 def manuscript_markdown(root: Path, ms: Manuscript, nonce: str, base: str | None = None,
-                        pending: dict[str, Pending] | None = None) -> str:
+                        pending: dict[str, Pending] | None = None,
+                        overrides: dict[str, str | None] | None = None,
+                        old_overrides: dict[str, str] | None = None) -> str:
     """The wrapped Markdown for the whole manuscript. With `base` and no
     `pending`, the redline is everything changed since `base` (reviewer view);
-    with `pending`, it is those frozen changes only (author view)."""
+    with `pending`, it is those frozen changes only (author view). `overrides`
+    and `old_overrides` substitute file text for Original or Compare views."""
     built: dict[str, list[str]] = {}
     included: set[str] = set()
     root_defs = ""
@@ -294,12 +297,21 @@ def manuscript_markdown(root: Path, ms: Manuscript, nonce: str, base: str | None
         return None
 
     for idx, rel in enumerate(ms.files):
-        path = root / rel
-        if not path.exists():
-            built[rel] = [f"::: {{.scrv-missing}}\n*{rel} has been deleted.*\n:::\n\n"]
-            continue
-        cur = path.read_text()
-        old = (gitutil.show(root, base, rel) or "") if base else None
+        if overrides is not None and rel in overrides:
+            cur = overrides[rel]
+            if cur is None:
+                built[rel] = [f"::: {{.scrv-missing}}\n*{rel} is not present in this version.*\n:::\n\n"]
+                continue
+        else:
+            path = root / rel
+            if not path.exists():
+                built[rel] = [f"::: {{.scrv-missing}}\n*{rel} has been deleted.*\n:::\n\n"]
+                continue
+            cur = path.read_text()
+        if old_overrides is not None and rel in old_overrides:
+            old = old_overrides[rel]
+        else:
+            old = (gitutil.show(root, base, rel) or "") if base else None
         defs = ""
         if latex.is_tex(rel):
             if latex.is_root(cur):
@@ -328,9 +340,12 @@ def manuscript_markdown(root: Path, ms: Manuscript, nonce: str, base: str | None
 
 
 def render(root: Path, ms: Manuscript, base: str | None = None,
-           pending: dict[str, Pending] | None = None) -> tuple[str, str]:
+           pending: dict[str, Pending] | None = None,
+           overrides: dict[str, str | None] | None = None,
+           old_overrides: dict[str, str] | None = None) -> tuple[str, str]:
     nonce = secrets.token_hex(8)
-    html, warnings = to_html(root, ms, manuscript_markdown(root, ms, nonce, base, pending), nonce)
+    md = manuscript_markdown(root, ms, nonce, base, pending, overrides=overrides, old_overrides=old_overrides)
+    html, warnings = to_html(root, ms, md, nonce)
     return sanitize.clean(_tag_references(html, bib_entries(root, ms))), warnings
 
 
