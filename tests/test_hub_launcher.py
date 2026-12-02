@@ -1,0 +1,135 @@
+"""Tests for multi-manuscript Hub mode and cross-platform launcher generators."""
+
+import plistlib
+from pathlib import Path
+
+from starlette.testclient import TestClient
+
+from scrivmark import config, hub, launcher, rounds
+from scrivmark.server import Viewer, build_app
+
+from conftest import git
+
+
+def _hub_client(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SCRIVMARK_CONFIG_DIR", str(tmp_path / ".config" / "scrivmark"))
+    monkeypatch.setenv("SCRIVMARK_DATA_DIR", str(tmp_path / ".local" / "share" / "scrivmark"))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Test")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "t@example.org")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "Test")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "t@example.org")
+    monkeypatch.setattr(config, "IDENTITY", tmp_path / ".config" / "scrivmark" / "config.toml")
+    viewer = Viewer(None, port=8765, hub_mode=True)
+    c = TestClient(build_app(viewer), base_url="http://127.0.0.1:8765")
+    c.cookies.set(viewer.cookie, viewer.token)
+    return c, viewer
+
+
+def test_hub_discovery_browse_setup_switch_tutorial_and_identity(tmp_path, monkeypatch):
+    c, _ = _hub_client(monkeypatch, tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+
+    # Repo 1: uninitialized git repo with a Markdown manuscript
+    r1 = work / "alpha-paper"
+    r1.mkdir()
+    (r1 / "draft.md").write_text("# Alpha\n\nA short paper.\n")
+    git(r1, "init", "-q", "-b", "main")
+    git(r1, "add", "-A")
+    git(r1, "-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-q", "-m", "init")
+
+    # Repo 2: already initialized git repo with an active review round
+    r2 = work / "beta-paper"
+    hub.create_tutorial(r2)
+    monkeypatch.setenv("SCRIVMARK_AS", "Barry W. Brook")
+    rounds.start(r2)
+    monkeypatch.delenv("SCRIVMARK_AS")
+
+    # 1. Starts on Hub Home
+    st = c.get("/api/state").json()
+    assert st["mode"] == "home" and st["hub"] is True and st["project"] is None
+
+    # 2. Identity can be set cleanly from browser API
+    assert c.get("/api/identity").json()["configured"] is False
+    id_res = c.post("/api/identity", json={"name": "Barry W. Brook", "statement": "Reviewed by BWB."})
+    assert id_res.status_code == 200 and id_res.json()["initials"] == "BWB"
+    assert c.get("/api/identity").json()["configured"] is True
+
+    # 3. /api/projects discovers beta-paper (configured, active round) and alpha-paper (candidate)
+    proj = c.get("/api/projects").json()
+    assert any(p["name"] == "beta-paper" and p["active_round"] for p in proj["configured"])
+    assert any(p["name"] == "alpha-paper" and not p["initialized"] for p in proj["candidates"])
+
+    # 4. /api/projects/browse lists work/ and refuses escaping $HOME
+    br = c.get(f"/api/projects/browse?dir={work}").json()
+    assert {d["name"] for d in br["dirs"]} == {"alpha-paper", "beta-paper"}
+    assert c.get("/api/projects/browse?dir=/").status_code == 400
+
+    # 5. Select uninitialized repo -> setup mode -> detect -> init -> opens in read mode
+    sel = c.post("/api/projects/select", json={"path": str(r1)})
+    assert sel.status_code == 200 and sel.json()["initialized"] is False
+    assert c.get("/api/state").json()["mode"] == "setup"
+    det = c.post("/api/projects/detect", json={"path": str(r1)}).json()
+    assert det["files"] == ["draft.md"]
+    ini = c.post("/api/projects/init", json={"path": str(r1), "files": ["draft.md"]})
+    assert ini.status_code == 200 and (r1 / "scrivmark.toml").exists()
+    st_r1 = c.get("/api/state").json()
+    assert st_r1["mode"] == "read" and st_r1["project"]["name"] == "alpha-paper" and "A short paper." in st_r1["html"]
+
+    # 6. Switch to beta-paper -> immediately shows active review round; back to Home -> mode == home
+    assert c.post("/api/projects/select", json={"path": str(r2)}).status_code == 200
+    st_r2 = c.get("/api/state").json()
+    assert st_r2["mode"] == "reviewer" and st_r2["project"]["name"] == "beta-paper"
+    assert c.post("/api/projects/select", json={"path": None}).status_code == 200
+    assert c.get("/api/state").json()["mode"] == "home"
+
+    # 7. One-click practice tutorial creates and opens tutorial repo
+    tut = c.post("/api/projects/tutorial", json={})
+    assert tut.status_code == 200 and Path(tut.json()["path"]).is_dir()
+    st_tut = c.get("/api/state").json()
+    assert st_tut["mode"] == "read" and "Do wombats prefer sunny burrows?" in st_tut["html"]
+
+
+def test_single_repo_viewer_refuses_hub_project_switching(repo):
+    viewer = Viewer(repo)
+    c = TestClient(build_app(viewer), base_url="http://127.0.0.1")
+    c.cookies.set(viewer.cookie, viewer.token)
+    assert c.get("/api/state").json()["hub"] is False
+    assert c.get("/api/projects").status_code == 400
+    assert c.post("/api/projects/select", json={"path": None}).status_code == 400
+
+
+def test_launcher_templates_and_desktop_install_uninstall(tmp_path, monkeypatch):
+    unit = launcher.render_systemd_unit(8765, "/usr/bin/python3")
+    assert "ExecStart=/usr/bin/python3 -m scrivmark hub --port 8765" in unit
+    assert "Restart=on-failure" in unit
+
+    plist_data = plistlib.loads(launcher.render_launchd_plist(8765, "/usr/bin/python3"))
+    assert plist_data["Label"] == launcher.LABEL
+    assert plist_data["ProgramArguments"] == ["/usr/bin/python3", "-m", "scrivmark", "hub", "--port", "8765"]
+    assert plist_data["RunAtLoad"] is True
+
+    vbs = launcher._wsl_vbs_script("Ubuntu-24.04", 8765, "/usr/bin/python3")
+    assert "wsl.exe -d Ubuntu-24.04" in vbs and "http://localhost:8765" in vbs
+
+    # Native Linux desktop shortcut install & uninstall in mocked HOME
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(launcher, "platform_kind", lambda: "linux")
+    (tmp_path / "Desktop").mkdir()
+    res = launcher.install(port=8765, service=False, desktop=True)
+    assert res["desktop"]["installed"] is True
+    assert (tmp_path / ".local/share/applications/scrivmark.desktop").exists()
+    assert (tmp_path / "Desktop/scrivmark.desktop").exists()
+    un = launcher.uninstall()
+    assert len(un["desktop"]["removed"]) == 2
+    assert not (tmp_path / "Desktop/scrivmark.desktop").exists()
+
+    # macOS .app bundle install & uninstall in mocked HOME
+    monkeypatch.setattr(launcher, "platform_kind", lambda: "macos")
+    res_mac = launcher.install(port=8765, service=False, desktop=True)
+    app_dir = tmp_path / "Applications" / "Scrivmark.app"
+    assert res_mac["desktop"]["installed"] is True and (app_dir / "Contents/MacOS/Scrivmark").exists()
+    launcher.uninstall()
+    assert not app_dir.exists()

@@ -266,20 +266,10 @@ def skill(install: Annotated[bool, typer.Option(help="Link the guide into ~/.cla
 @app.command()
 def tutorial(target: Annotated[Path, typer.Argument(help="Folder to create.")] = Path("scrivmark-tutorial")):
     """Create a one-page practice manuscript in its own git repository."""
-    from importlib.resources import files
+    from . import hub
 
-    target = target.expanduser().resolve()
-    if target.exists() and any(target.iterdir()):
-        raise ScrivError(f"{target} already exists and is not empty.")
-    src = files("scrivmark") / "tutorial"
-    shutil.copytree(str(src), target, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
-    g = lambda *a: subprocess.run(["git", *a], cwd=target, check=True, capture_output=True)  # noqa: E731
-    ensure_ignored(target)
-    g("init", "-q", "-b", "main")
-    g("add", "-A")
-    g("-c", "user.name=Sam Student", "-c", "user.email=sam@example.org", "-c", "commit.gpgsign=false",
-      "commit", "-q", "--author", "Sam Student <sam@example.org>", "-m", "Draft of the wombat burrow note")
-    typer.echo(f"Practice manuscript ready in {target}\n\nNext:\n  cd {target}\n  scrivmark start\n  scrivmark serve\n\n"
+    target = hub.create_tutorial(target)
+    typer.echo(f"Practice manuscript ready in {target}\n\nNext:\n  cd {target}\n  scrivmark serve\n\n"
                "The walk-through is in TUTORIAL.md in that folder, and at\n"
                "https://github.com/BWBrook/scrivmark/blob/main/src/scrivmark/tutorial/TUTORIAL.md")
 
@@ -1046,10 +1036,93 @@ def stop():
 @app.command()
 def serve(port: Annotated[int, typer.Option(help="Default: $PORT, else scrivmark.toml's [viewer] port, else 8765 or the next free one.")] = 0,
           open_browser: Annotated[bool, typer.Option("--browser/--no-browser", help="Open a browser too.")] = False):
-    """Run the local viewer and print its address."""
+    """Run the local viewer for the current repository and print its address."""
     from .server import run
 
     run(_root(), port, open_browser)
+
+
+@app.command("hub")
+def hub_(
+    port: Annotated[int, typer.Option(help="Port for the multi-manuscript Hub (default: 8765).")] = 0,
+    open_browser: Annotated[bool, typer.Option("--browser/--no-browser", help="Open in your default browser.")] = False,
+    ensure: Annotated[bool, typer.Option("--ensure", help="Start in the background if not running, print URL, and exit.")] = False,
+    stop_it: Annotated[bool, typer.Option("--stop", help="Stop the running Hub server.")] = False,
+    path: Annotated[Optional[Path], typer.Option("--path", help="Open this repository immediately.")] = None,
+    as_json: Json = False,
+):
+    """Run the lightweight multi-manuscript Hub (switch repos, init, review, and merge in the browser)."""
+    from . import hub as hubmod
+    from . import server
+
+    if stop_it:
+        stopped_port = server.stop_hub()
+        _emit({"stopped": True, "port": stopped_port}, as_json, f"Stopped scrivmark hub on port {stopped_port}.")
+        return
+    if ensure:
+        u = server.ensure_hub(port or server.DEFAULT_PORT)
+        _emit({"url": u}, as_json, u)
+        return
+    initial = hubmod.resolve_repo(str(path)) if path else None
+    server.run_hub(port, open_browser, initial_root=initial)
+
+
+launcher_app = typer.Typer(help="Install or check the always-on background Hub service and desktop shortcut.", no_args_is_help=True)
+app.add_typer(launcher_app, name="launcher")
+
+
+@launcher_app.command("install")
+def launcher_install(
+    port: Annotated[int, typer.Option(help="Port for the local Hub (default: 8765).")] = 8765,
+    service: Annotated[bool, typer.Option("--service/--no-service", help="Install lightweight systemd/launchd user service.")] = True,
+    desktop: Annotated[bool, typer.Option("--desktop/--no-desktop", help="Install clickable Desktop / Start Menu / macOS App shortcut.")] = True,
+    as_json: Json = False,
+):
+    """Install the background Hub service (systemd/launchd) and clickable Desktop shortcut."""
+    from . import launcher
+
+    res = launcher.install(port=port, service=service, desktop=desktop)
+    lines = [f"scrivmark launcher ({res['platform']}) → {res['url']}"]
+    if svc := res.get("service"):
+        st = "enabled and running" if svc.get("enabled") else f"written ({svc.get('note', 'not started')})"
+        lines.append(f"  Service ({svc['kind']}): {st} — {svc['path']}")
+    if desk := res.get("desktop"):
+        if desk.get("shortcuts"):
+            lines.append("  Shortcuts: " + ", ".join(desk["shortcuts"]))
+        else:
+            lines.append(f"  Shortcuts: not created ({desk.get('note') or desk.get('errors') or 'unsupported'})")
+    _emit(res, as_json, "\n".join(lines))
+
+
+@launcher_app.command("status")
+def launcher_status(as_json: Json = False):
+    """Show whether the background Hub service is installed and running (with memory usage)."""
+    from . import launcher
+
+    res = launcher.status()
+    rss = f" · {res['rss_mb']} MB RSS" if res.get("rss_mb") is not None else ""
+    hub_line = f"running at {res['url']} (pid {res['pid']}{rss})" if res["running"] else "not running"
+    lines = [
+        f"Platform: {res['platform']}",
+        f"Hub: {hub_line}",
+        f"Service: {'active' if res['service_active'] else 'installed (inactive)' if res['service_installed'] else 'not installed'}"
+        + (f" ({res['service_path']})" if res.get("service_path") else ""),
+    ]
+    _emit(res, as_json, "\n".join(lines))
+
+
+@launcher_app.command("uninstall")
+def launcher_uninstall(as_json: Json = False):
+    """Stop and remove the background Hub service and desktop shortcuts."""
+    from . import launcher
+
+    res = launcher.uninstall()
+    removed = (res.get("desktop") or {}).get("removed") or []
+    lines = [
+        f"Service removed: {bool((res.get('service') or {}).get('removed'))}",
+        f"Shortcuts removed: {', '.join(removed) if removed else 'none'}",
+    ]
+    _emit(res, as_json, "\n".join(lines))
 
 
 if __name__ == "__main__":

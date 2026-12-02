@@ -24,7 +24,7 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Respon
 from starlette.routing import Route
 from watchfiles import awatch
 
-from . import compare, config, figures, gitutil, latex, record, render, review, rounds
+from . import compare, config, figures, gitutil, hub, latex, record, render, review, rounds
 from .blocks import guarded_segments, line_of
 from .errors import Conflict, ScrivError, StaleRevision
 from .selection import PLACEHOLDER, _plain, map_selection
@@ -73,11 +73,12 @@ def _highlight_spec(block: str, s: int, e: int, tex: bool | dict[str, str]) -> d
 
 
 class Viewer:
-    def __init__(self, root: Path, port: int = 0):
-        self.root = root
+    def __init__(self, root: Path | None = None, port: int = 0, hub_mode: bool = False):
+        self.hub_mode = hub_mode
+        self.root: Path | None = root.resolve() if root is not None else None
         self.port = port
         self.cookie = f"{COOKIE}-{port}"
-        saved = read_json(viewer_file(root), {})
+        saved = read_json(hub.hub_file() if hub_mode else viewer_file(self.root), {})
         self.token = saved.get("token") or secrets.token_urlsafe(18)
         self.cache: tuple[str, dict] | None = None
         self.clean_cache: tuple[str, dict] | None = None
@@ -85,22 +86,60 @@ class Viewer:
         self.lock = threading.Lock()
         self.listeners: set[asyncio.Queue] = set()
         self.server: uvicorn.Server | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._watch_wake: asyncio.Event | None = None
+        self._watch_stop: asyncio.Event | None = None
 
     # ------------------------------------------------------------ state
 
+    def need_root(self) -> Path:
+        if self.root is None:
+            raise ScrivError("No manuscript is open. Pick one from Manuscripts.")
+        return self.root
+
+    def select_project(self, path: Path | None) -> None:
+        with self.lock:
+            self.root = path.resolve() if path is not None else None
+            self.cache = None
+            self.clean_cache = None
+            self.original_cache = None
+        if self.root is not None:
+            hub.remember(self.root)
+        self.wake_watch()
+
+    def wake_watch(self) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        def _signal():
+            if self._watch_stop is not None:
+                self._watch_stop.set()
+            if self._watch_wake is not None:
+                self._watch_wake.set()
+        try:
+            loop.call_soon_threadsafe(_signal)
+        except RuntimeError:
+            pass
+
     def current(self) -> review.Review | None:
+        if self.root is None:
+            return None
         try:
             return review.active(self.root)
         except ScrivError:
             return None
 
     def graphics_paths(self) -> list[tuple[str, str]]:
+        if self.root is None:
+            return []
         try:
             return latex.graphics_paths(self.root, config.load(self.root).files)
         except ScrivError:
             return []
 
     def mode(self, rv: review.Review | None) -> str:
+        if self.root is None:
+            return "home"
         if rv is None:
             return "read"
         if rv.status == "closed":
@@ -116,9 +155,11 @@ class Viewer:
             return self._state()
 
     def _clean(self) -> dict:
+        if self.root is None:
+            return {"key": "home", "html": "", "title": "scrivmark", "round": None}
         ms = config.load(self.root)
         paths = [config.CONFIG, *ms.files, *ms.bibliography, *([ms.csl] if ms.csl else [])]
-        key = f"clean:{gitutil.current_branch(self.root)}:{revision(self.root, paths)}"
+        key = f"clean:{self.root}:{gitutil.current_branch(self.root)}:{revision(self.root, paths)}"
         if self.clean_cache and self.clean_cache[0] == key:
             return self.clean_cache[1]
         try:
@@ -140,13 +181,15 @@ class Viewer:
         """The manuscript as it stood before this review round began (at its
         base commit), with no tracked changes or comments."""
         with self.lock:
+            if self.root is None:
+                return {"key": "home", "html": "", "title": "scrivmark", "round": None, "base": None, "author_branch": None}
             rv = self.current()
             if rv is None:
                 return {**self._clean(), "base": None, "author_branch": gitutil.current_branch(self.root)}
             ms = config.load(self.root)
             base = rv.rec["round"]["base"]
             paths = [config.CONFIG, *ms.bibliography, *([ms.csl] if ms.csl else [])]
-            key = f"orig:{rv.id}:{base}:{revision(self.root, paths)}"
+            key = f"orig:{self.root}:{rv.id}:{base}:{revision(self.root, paths)}"
             if self.original_cache and self.original_cache[0] == key:
                 return self.original_cache[1]
             overrides = {rel: gitutil.show(self.root, base, rel) for rel in ms.files}
@@ -166,7 +209,25 @@ class Viewer:
         revision is taken first and everything shown is read after it, so a
         page is never older than its revision: a change made meanwhile by the
         CLI makes the page's next edit stale rather than overwriting it."""
-        ms = config.load(self.root)
+        if self.root is None:
+            return {
+                "key": "home", "mode": "home", "hub": self.hub_mode, "project": None,
+                "branch": None, "html": "", "warnings": [], "round": None, "rev": None,
+                "me": review.me(None), "threads": [], "drafts": [], "asks": [], "changes": [], "news": None,
+            }
+        try:
+            ms = config.load(self.root)
+        except ScrivError as e:
+            if self.hub_mode:
+                branch = gitutil.current_branch(self.root) if (self.root / ".git").exists() else None
+                return {
+                    "key": f"setup:{self.root}:{branch}", "mode": "setup", "hub": True,
+                    "project": {"path": str(self.root), "name": self.root.name, "title": self.root.name, "initialized": False},
+                    "branch": branch, "html": "", "warnings": [], "round": None, "rev": None,
+                    "me": review.me(self.root), "threads": [], "drafts": [], "asks": [], "changes": [], "news": None,
+                    "setup_reason": str(e),
+                }
+            raise
         rv = self.current()
         rev = rv.rev() if rv else None
         rv = self.current()
@@ -174,7 +235,7 @@ class Viewer:
         key_paths = [config.CONFIG, *ms.files, *ms.bibliography, *([ms.csl] if ms.csl else []),
                      *([rv.record_rel, rv.drafts_rel, rv.accepted_rel, rv.reverted_rel,
                         str(review._asks_path(rv).relative_to(self.root))] if rv else [])]
-        key = f"{branch}:{review.me(self.root)}:{rev}:{revision(self.root, key_paths)}"
+        key = f"{self.root}:{branch}:{review.me(self.root)}:{rev}:{revision(self.root, key_paths)}"
         if self.cache and self.cache[0] == key:
             return self.cache[1]
         mode = self.mode(rv)
@@ -211,7 +272,9 @@ class Viewer:
         except RuntimeError as e:
             html, warnings = f"<pre class='scrv-error'>{_esc(str(e))}</pre>", ""
         data = {
-            "key": key, "mode": mode, "branch": branch, "html": html,
+            "key": key, "mode": mode, "hub": self.hub_mode,
+            "project": {"path": str(self.root), "name": self.root.name, "title": ms.title or self.root.name, "initialized": True},
+            "branch": branch, "html": html,
             "warnings": [w for w in warnings.splitlines() if w.strip()][:20],
             "round": rv.rec["round"] if rv else None,
             "rev": rev,
@@ -293,6 +356,9 @@ class Viewer:
             q.put_nowait("changed")
 
     async def watch(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._watch_wake = asyncio.Event()
+
         def relevant(_, path: str) -> bool:
             p = Path(path)
             if ".git" in p.parts:
@@ -301,8 +367,24 @@ class Viewer:
                 return p.name in ("drafts.json", "asks.json", "as.json", "accepted_edits.json", "reverted_edits.json")
             return not p.name.startswith(".")
 
-        async for _ in awatch(self.root, watch_filter=relevant, debounce=250, recursive=True):
-            await self.notify()
+        while True:
+            self._watch_wake.clear()
+            watched = self.root
+            active = watched is not None and watched.is_dir() and (not self.hub_mode or bool(self.listeners))
+            if not active:
+                await self._watch_wake.wait()
+                continue
+            stop = asyncio.Event()
+            self._watch_stop = stop
+            try:
+                async for _ in awatch(watched, watch_filter=relevant, debounce=250, recursive=True, stop_event=stop):
+                    if self.root != watched or (self.hub_mode and not self.listeners):
+                        break
+                    await self.notify()
+            except OSError:
+                await asyncio.sleep(1.0)
+            finally:
+                self._watch_stop = None
 
 
 def _esc(s: str) -> str:
@@ -336,12 +418,18 @@ def build_app(viewer: Viewer) -> Starlette:
         "/api/round/start", "/api/round/open", "/api/round/request",
         "/api/round/act-as", "/api/round/checkout", "/api/round/fetch",
         "/api/compare/import",
+        "/api/projects/select", "/api/projects/detect", "/api/projects/init",
+        "/api/projects/tutorial", "/api/projects/forget", "/api/projects/roots",
+        "/api/identity",
     )
     ALLOW_WAITING_PATHS = (
         "/api/selection",
         "/api/round/start", "/api/round/open", "/api/round/request",
         "/api/round/act-as", "/api/round/checkout", "/api/round/fetch",
         "/api/compare/import",
+        "/api/projects/select", "/api/projects/detect", "/api/projects/init",
+        "/api/projects/tutorial", "/api/projects/forget", "/api/projects/roots",
+        "/api/identity",
     )
 
     def guard(handler, mutate: bool = False):
@@ -396,7 +484,7 @@ def build_app(viewer: Viewer) -> Starlette:
             return HTMLResponse("<p>scrivmark answers only on 127.0.0.1 or localhost.</p>", status_code=403)
         if request.query_params.get("t") != viewer.token and not authorised(request) and not local_navigation(request):
             return HTMLResponse("<p>Open the address that <code>scrivmark url</code> prints.</p>", status_code=403)
-        resp = HTMLResponse((STATIC / name).read_text(), headers={"Content-Security-Policy": CSP})
+        resp = HTMLResponse((STATIC / name).read_text(), headers={"Content-Security-Policy": CSP, "Cache-Control": "no-cache"})
         resp.set_cookie(viewer.cookie, viewer.token, httponly=True, samesite="strict")
         return resp
 
@@ -404,11 +492,14 @@ def build_app(viewer: Viewer) -> Starlette:
         name = request.path_params["name"]
         if name not in ("app.js", "app.css", "read.js"):
             return Response(status_code=404)
-        return Response((STATIC / name).read_text(), media_type=mimetypes.guess_type(name)[0])
+        return Response((STATIC / name).read_text(), media_type=mimetypes.guess_type(name)[0],
+                        headers={"Cache-Control": "no-cache"})
 
     async def repo_file(request: Request):
         if not authorised(request):
             return Response(status_code=403)
+        if viewer.root is None:
+            return Response(status_code=404)
         rel = figures.locate(viewer.root, request.path_params["path"], viewer.graphics_paths())
         p = (viewer.root / rel).resolve()
         if viewer.root.resolve() not in p.parents or ".git" in p.parts or ".scrivmark" in p.parts or not p.is_file():
@@ -418,6 +509,8 @@ def build_app(viewer: Viewer) -> Starlette:
     async def figure_png(request: Request):
         if not authorised(request):
             return Response(status_code=403)
+        if viewer.root is None:
+            return Response(status_code=404)
         rel = request.path_params["path"]
         if not rel.endswith(".png"):
             return Response(status_code=404)
@@ -430,6 +523,8 @@ def build_app(viewer: Viewer) -> Starlette:
     async def tikz_svg(request: Request):
         if not authorised(request):
             return Response(status_code=403)
+        if viewer.root is None:
+            return Response(status_code=404)
         name = request.path_params["name"]
         out, reason = await asyncio.to_thread(figures.tikz, viewer.root, name.removesuffix(".svg"))
         headers = {"Content-Security-Policy": "sandbox; script-src 'none'"}
@@ -461,7 +556,7 @@ def build_app(viewer: Viewer) -> Starlette:
         return JSONResponse(viewer.original())
 
     def rounds_info(request: Request, b: dict):
-        root = viewer.root
+        root = viewer.need_root()
         rv = viewer.current()
         branch = gitutil.current_branch(root)
         has_remote = gitutil.has_remote(root)
@@ -502,22 +597,24 @@ def build_app(viewer: Viewer) -> Starlette:
         })
 
     def round_start(request: Request, b: dict):
+        root = viewer.need_root()
         author_branch = (b.get("author_branch") or "").strip() or None
         statement = (b.get("statement") or "").strip() or None
-        rv = rounds.start(viewer.root, author_branch=author_branch, statement=statement)
+        rv = rounds.start(root, author_branch=author_branch, statement=statement)
         return JSONResponse({"round": rv.id, "branch": f"{review.BRANCH_PREFIX}{rv.id}", "status": rv.status})
 
     def round_open(request: Request, b: dict):
+        root = viewer.need_root()
         rid = (b.get("round") or "").strip()
         if not rid:
             raise ScrivError("Name the round to open.")
         claim = bool(b.get("claim"))
         if "as_name" in b:
             name = (b.get("as_name") or "").strip()
-            config.acting_as(viewer.root, name or None)
+            config.acting_as(root, name or None)
             if name:
                 claim = True
-        return JSONResponse(rounds.open_round(viewer.root, rid, claim=claim))
+        return JSONResponse(rounds.open_round(root, rid, claim=claim))
 
     def round_return(request: Request, b: dict):
         rv = viewer.need()
@@ -552,35 +649,38 @@ def build_app(viewer: Viewer) -> Starlette:
         return JSONResponse(rounds.abandon(viewer.root, force=force))
 
     def round_request(request: Request, b: dict):
+        root = viewer.need_root()
         name = (b.get("reviewer") or "").strip()
         if not name:
             raise ScrivError("Enter the reviewer's name.")
         initials = (b.get("initials") or "").strip() or config.initials_of(name)
         gh_user = (b.get("github") or "").strip() or None
         author_branch = (b.get("author_branch") or "").strip() or None
-        rv = rounds.request(viewer.root, name, initials, gh_user, author_branch=author_branch)
+        rv = rounds.request(root, name, initials, gh_user, author_branch=author_branch)
         return JSONResponse({"round": rv.id, "reviewer": name, "initials": initials, "status": rv.status})
 
     def round_act_as(request: Request, b: dict):
+        root = viewer.need_root()
         if env_as := os.environ.get("SCRIVMARK_AS"):
             raise ScrivError(f"SCRIVMARK_AS={env_as!r} is set in the environment and overrides switching persona here.")
         name = (b.get("name") or "").strip()
-        config.acting_as(viewer.root, name or None)
+        config.acting_as(root, name or None)
         rv = viewer.current()
         if (rv and rv.status == "returned" and rv.rec["round"]["author"] is None
-                and not review.other_side(rv.rec, review.me(viewer.root))
-                and not [p for p in gitutil.dirty_paths(viewer.root) if not review.is_managed(p)]):
-            rounds.open_round(viewer.root, rv.id)
-        return JSONResponse({"acting_as": name or None, "me": review.me(viewer.root)})
+                and not review.other_side(rv.rec, review.me(root))
+                and not [p for p in gitutil.dirty_paths(root) if not review.is_managed(p)]):
+            rounds.open_round(root, rv.id)
+        return JSONResponse({"acting_as": name or None, "me": review.me(root)})
 
     def round_checkout(request: Request, b: dict):
+        root = viewer.need_root()
         branch = (b.get("branch") or "").strip()
         if not branch:
             raise ScrivError("Name the branch to switch to.")
-        return JSONResponse(rounds.checkout_branch(viewer.root, branch))
+        return JSONResponse(rounds.checkout_branch(root, branch))
 
     def round_fetch(request: Request, b: dict):
-        return JSONResponse(rounds.fetch_round(viewer.root))
+        return JSONResponse(rounds.fetch_round(viewer.need_root()))
 
     MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
@@ -599,21 +699,23 @@ def build_app(viewer: Viewer) -> Starlette:
         return out
 
     def refs_info(request: Request, b: dict):
-        return JSONResponse(compare.list_refs(viewer.root))
+        return JSONResponse(compare.list_refs(viewer.need_root()))
 
     def compare_view(request: Request, b: dict):
+        root = viewer.need_root()
         kind = b.get("kind") or ("offline" if b.get("files") else "refs")
         if kind == "offline":
             files = _check_upload_files(b.get("files"))
             base = (b.get("base") or "").strip() or compare.WORKTREE
-            return JSONResponse(compare.compare_offline(viewer.root, files, base_ref=base))
+            return JSONResponse(compare.compare_offline(root, files, base_ref=base))
         base = (b.get("base") or "").strip()
         target = (b.get("target") or "").strip() or compare.WORKTREE
         if not base:
             raise ScrivError("Choose a base version to compare from.")
-        return JSONResponse(compare.compare_refs(viewer.root, base, target))
+        return JSONResponse(compare.compare_refs(root, base, target))
 
     def compare_import(request: Request, b: dict):
+        root = viewer.need_root()
         files = _check_upload_files(b.get("files"))
         into_current = bool(b.get("into_current", False))
         if into_current:
@@ -623,7 +725,7 @@ def build_app(viewer: Viewer) -> Starlette:
             if not b.get("rev") or rv.rev() != b.get("rev"):
                 raise StaleRevision("The round changed before the import; please try again.")
         res = compare.import_offline(
-            viewer.root,
+            root,
             files,
             author_branch=(b.get("author_branch") or "").strip() or None,
             reviewer_name=(b.get("reviewer") or "").strip() or None,
@@ -634,12 +736,94 @@ def build_app(viewer: Viewer) -> Starlette:
         )
         return JSONResponse(res)
 
+    def _need_hub() -> None:
+        if not viewer.hub_mode:
+            raise ScrivError("Manuscript switching is available in Hub mode (`scrivmark hub`).")
+
+    def identity_get(request: Request, b: dict):
+        try:
+            me = config.identity(None)
+            return JSONResponse({"configured": True, "name": me.name, "initials": me.initials,
+                                 "statement": config.default_statement(me), "custom_statement": me.statement})
+        except ScrivError as e:
+            return JSONResponse({"configured": False, "error": str(e), "name": "", "initials": "", "statement": ""})
+
+    def identity_set(request: Request, b: dict):
+        name = (b.get("name") or "").strip()
+        if not name:
+            raise ScrivError("Enter your name.")
+        initials = (b.get("initials") or "").strip() or config.initials_of(name)
+        stmt = (b.get("statement") or "").strip() or None
+        config.set_identity(name, initials, stmt)
+        me = config.identity(None)
+        return JSONResponse({"configured": True, "name": me.name, "initials": me.initials,
+                             "statement": config.default_statement(me)})
+
+    def projects_list(request: Request, b: dict):
+        _need_hub()
+        data = hub.list_projects(viewer.root)
+        try:
+            me = config.identity(None)
+            data["identity"] = {"configured": True, "name": me.name, "initials": me.initials,
+                                "statement": config.default_statement(me)}
+        except ScrivError:
+            data["identity"] = {"configured": False, "name": "", "initials": "", "statement": ""}
+        return JSONResponse(data)
+
+    def projects_browse(request: Request, b: dict):
+        _need_hub()
+        return JSONResponse(hub.browse(request.query_params.get("dir") or None))
+
+    def projects_select(request: Request, b: dict):
+        _need_hub()
+        raw = b.get("path")
+        if not raw:
+            viewer.select_project(None)
+            return JSONResponse({"current": None})
+        repo = hub.resolve_repo(str(raw))
+        viewer.select_project(repo)
+        return JSONResponse({"current": str(repo), "name": repo.name, "initialized": (repo / config.CONFIG).is_file()})
+
+    def projects_detect(request: Request, b: dict):
+        _need_hub()
+        return JSONResponse(hub.detect_project(str(b.get("path") or "")))
+
+    def projects_init(request: Request, b: dict):
+        _need_hub()
+        files = b.get("files")
+        if files is not None and not isinstance(files, list):
+            raise ScrivError("files must be a list of relative paths.")
+        info = hub.init_project(str(b.get("path") or ""), files)
+        viewer.select_project(Path(info["path"]))
+        return JSONResponse(info)
+
+    def projects_tutorial(request: Request, b: dict):
+        _need_hub()
+        repo = hub.open_tutorial()
+        viewer.select_project(repo)
+        return JSONResponse({"path": str(repo), "name": repo.name})
+
+    def projects_forget(request: Request, b: dict):
+        _need_hub()
+        raw = str(b.get("path") or "").strip()
+        if raw:
+            hub.forget(raw)
+        return JSONResponse({"ok": True})
+
+    def projects_roots(request: Request, b: dict):
+        _need_hub()
+        roots = b.get("roots")
+        if not isinstance(roots, list):
+            raise ScrivError("roots must be a list of directory paths.")
+        return JSONResponse({"roots": hub.set_roots([str(r) for r in roots if str(r).strip()])})
+
     def state(request: Request, b: dict):
         return JSONResponse(viewer.state())
 
     async def events(request: Request):
         q: asyncio.Queue = asyncio.Queue()
         viewer.listeners.add(q)
+        viewer.wake_watch()
 
         async def stream():
             try:
@@ -654,6 +838,8 @@ def build_app(viewer: Viewer) -> Starlette:
                         yield ": ping\n\n"
             finally:
                 viewer.listeners.discard(q)
+                if viewer.hub_mode and not viewer.listeners:
+                    viewer.wake_watch()
 
         return StreamingResponse(stream(), media_type="text/event-stream")
 
@@ -721,13 +907,14 @@ def build_app(viewer: Viewer) -> Starlette:
         return JSONResponse(t or {})
 
     def source_get(request: Request, b: dict):
+        root = viewer.need_root()
         rel = request.query_params["file"]
-        ms = config.load(viewer.root)
+        ms = config.load(root)
         if rel not in ms.sources:
             raise ScrivError(f"{rel} is not a manuscript file")
         first, last = (int(x) for x in request.query_params["lines"].split("-"))
         # one read gives both the text and its revision, so a save in between cannot pair old text with a new revision
-        data = (viewer.root / rel).read_bytes()
+        data = (root / rel).read_bytes()
         lines = data.decode().splitlines(keepends=True)
         text = "".join(lines[first - 1 : last]).rstrip("\n")
         rv = viewer.current()
@@ -800,6 +987,16 @@ def build_app(viewer: Viewer) -> Starlette:
         Route("/api/state", guard(state)),
         Route("/api/clean", guard(clean)),
         Route("/api/original", guard(original)),
+        Route("/api/projects", guard(projects_list)),
+        Route("/api/projects/browse", guard(projects_browse)),
+        Route("/api/projects/select", guard(projects_select, True), methods=["POST"]),
+        Route("/api/projects/detect", guard(projects_detect, True), methods=["POST"]),
+        Route("/api/projects/init", guard(projects_init, True), methods=["POST"]),
+        Route("/api/projects/tutorial", guard(projects_tutorial, True), methods=["POST"]),
+        Route("/api/projects/forget", guard(projects_forget, True), methods=["POST"]),
+        Route("/api/projects/roots", guard(projects_roots, True), methods=["POST"]),
+        Route("/api/identity", guard(identity_get)),
+        Route("/api/identity", guard(identity_set, True), methods=["POST"]),
         Route("/api/rounds", guard(rounds_info)),
         Route("/api/refs", guard(refs_info)),
         Route("/api/compare", guard(compare_view), methods=["POST"]),
@@ -946,3 +1143,85 @@ def running_url(root: Path) -> str | None:
     except (OSError, KeyError, TypeError):
         return None
     return saved["url"]
+
+
+def hub_running_url() -> str | None:
+    """The address of the running multi-manuscript Hub viewer, if any."""
+    saved = read_json(hub.hub_file(), {})
+    if not saved.get("port") or _port_free(saved["port"]):
+        return None
+    try:
+        os.kill(saved["pid"], 0)
+    except (OSError, KeyError, TypeError):
+        return None
+    return saved["url"]
+
+
+def run_hub(port: int = 0, open_browser: bool = False, initial_root: Path | None = None) -> bool:
+    """Run the lightweight multi-manuscript Hub server on 127.0.0.1."""
+    if existing := hub_running_url():
+        print(f"scrivmark hub already running: {existing}", flush=True)
+        if open_browser:
+            webbrowser.open(existing)
+        return False
+    port = choose_port(port, None)
+    viewer = Viewer(initial_root, port, hub_mode=True)
+    url = f"http://127.0.0.1:{port}/?t={viewer.token}"
+    hf = hub.hub_file()
+    hf.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(hf, json.dumps({"token": viewer.token, "port": port, "url": url, "pid": os.getpid()}))
+    try:
+        os.chmod(hf, 0o600)
+    except OSError:
+        pass
+    print(f"scrivmark hub: {url}\n(on this machine, http://localhost:{port} also works)\n"
+          "Open it in your browser to browse and switch manuscripts. Ctrl-C stops it.", flush=True)
+    if open_browser:
+        webbrowser.open(url)
+    viewer.server = uvicorn.Server(uvicorn.Config(build_app(viewer), host="127.0.0.1", port=port, log_level="warning",
+                                                  timeout_graceful_shutdown=1))
+    viewer.server.run()
+    return True
+
+
+def stop_hub(wait: float = 5.0) -> int:
+    """Ask the running Hub server to stop, waiting until its port is free."""
+    import urllib.request
+
+    if hub_running_url() is None:
+        raise ScrivError("No scrivmark hub is running.")
+    saved = read_json(hub.hub_file(), {})
+    req = urllib.request.Request(f"http://127.0.0.1:{saved['port']}/api/stop", method="POST", data=b"",
+                                 headers={"x-scrivmark": saved["token"]})
+    try:
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5).close()
+    except OSError as e:
+        raise ScrivError(f"The hub on port {saved['port']} did not accept the request to stop ({e}).") from e
+    deadline = time.monotonic() + wait
+    while not _port_free(saved["port"]):
+        if time.monotonic() > deadline:
+            raise ScrivError(f"The hub on port {saved['port']} is still shutting down.")
+        time.sleep(0.1)
+    return saved["port"]
+
+
+def ensure_hub(port: int = DEFAULT_PORT, wait: float = 6.0) -> str:
+    """Return the URL of the running Hub, spawning it in the background if needed."""
+    import subprocess
+
+    if url := hub_running_url():
+        return url
+    log_dir = Path.home() / ".local" / "state" / "scrivmark"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "hub.log"
+    with open(log_file, "ab") as lf:
+        subprocess.Popen(
+            [sys.executable, "-m", "scrivmark", "hub", "--port", str(port)],
+            stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True,
+        )
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        if url := hub_running_url():
+            return url
+        time.sleep(0.15)
+    raise ScrivError(f"Could not start scrivmark hub on port {port}; see {log_file}.")

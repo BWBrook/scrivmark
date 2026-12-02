@@ -10,6 +10,7 @@
 <header id="bar">
   <div class="bar-left">
     <span class="brand">scrivmark</span>
+    <button id="hubbtn" hidden title="Switch manuscript or open folder (m)" aria-haspopup="dialog"><span aria-hidden="true">⌂</span><span id="hubname">Manuscripts</span><span class="caret" aria-hidden="true">▾</span></button>
     <span id="mode" class="badge"></span>
     <button id="roundbtn" title="Manage review rounds, hand off, switch branches or persona (r)" aria-haspopup="dialog"><span id="roundid"></span><span class="caret" aria-hidden="true">▾</span></button>
     <span id="conn" class="badge offline" hidden title="The viewer has lost touch with scrivmark serve">offline</span>
@@ -36,6 +37,7 @@
 <div id="statement" hidden></div>
 <div id="hint" hidden></div>
 <div id="files" hidden></div>
+<section id="hubhome" hidden aria-label="Manuscripts"></section>
 <main id="layout">
   <article id="doc"><p class="loading">Rendering the manuscript… A long one can take ten seconds or so the first time.</p></article>
   <aside id="margin"></aside>
@@ -88,6 +90,20 @@
     <button class="dlg-x" data-close="comparebox" title="Close (Esc)">×</button>
   </div>
   <div id="comparebody"><p class="loading">Loading versions…</p></div>
+</dialog>
+<dialog id="hubbox" aria-label="Switch manuscript">
+  <div class="dlg-head">
+    <h2>Manuscripts</h2>
+    <button class="dlg-x" data-close="hubbox" title="Close (Esc)">×</button>
+  </div>
+  <div id="hubbody"><p class="loading">Scanning repositories…</p></div>
+</dialog>
+<dialog id="browsebox" aria-label="Browse folders">
+  <div class="dlg-head">
+    <h2>Open repository folder</h2>
+    <button class="dlg-x" data-close="browsebox" title="Close (Esc)">×</button>
+  </div>
+  <div id="browsebody"><p class="loading">Loading folders…</p></div>
 </dialog>
 <dialog id="zoombox" aria-label="Figure">
   <div class="zoombar">

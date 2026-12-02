@@ -6,7 +6,7 @@ try {
   F.resolved = localStorage.getItem("scrivmark-show-resolved") !== "off";
   F.notes = localStorage.getItem("scrivmark-show-notes") !== "off";
 } catch { /* ignore */ }
-const MODES = ["reviewer", "author", "signoff", "waiting", "read", "closed"];
+const MODES = ["reviewer", "author", "signoff", "waiting", "read", "closed", "home", "setup"];
 function syncBodyClasses() {
   for (const m of MODES) document.body.classList.toggle(m, !!S.st && S.st.mode === m);
   document.body.classList.toggle("queue-open", Q.open);
@@ -157,12 +157,18 @@ async function load(force = false) {
   if (S.editing) { notice("The manuscript changed elsewhere; the page will refresh when you finish editing."); return; }
   const keep = scrollAnchor();
   const round = r => (r && r.round ? r.round.id : null);
-  const fresh = !S.st || round(S.st) !== round(st);
-  if (fresh && S.st) { saveWork(true); S.compose = {}; S.popDraft = null; S.edits = {}; touched.clear(); closePop(); }
+  const proj = r => (r && r.project ? r.project.path : null);
+  const switchedProj = !S.st || proj(S.st) !== proj(st);
+  const fresh = switchedProj || round(S.st) !== round(st);
+  if (fresh && S.st) {
+    saveWork(true); S.compose = {}; S.popDraft = null; S.edits = {}; touched.clear(); closePop();
+    if (switchedProj) { S.compare = null; $("#comparebar").hidden = true; }
+  }
   S.st = st; S.key = st.key;
   if (fresh) restoreWork();
   draw();
-  restoreScroll(keep);
+  if (switchedProj) scrollTo(0, 0);
+  else restoreScroll(keep);
 }
 
 function scrollAnchor() {
@@ -178,7 +184,7 @@ function restoreScroll(a) {
 
 // ------------------------------------------------------------------ drawing
 
-const MODE = { reviewer: "Reviewing", author: "Responding", signoff: "Signing off", waiting: "Waiting", read: "Reading", closed: "Closed" };
+const MODE = { reviewer: "Reviewing", author: "Responding", signoff: "Signing off", waiting: "Waiting", read: "Reading", closed: "Closed", home: "Manuscripts", setup: "Setup" };
 const WAITING = {
   open: "The reviewer is reviewing this round.",
   returned: "The authors have this round: they are deciding the changes and replying.",
@@ -310,6 +316,20 @@ function liveEditCount() {
 function draw() {
   const st = S.st;
   syncBodyClasses();
+  const hb = $("#hubbtn");
+  hb.hidden = !st.hub;
+  if (st.hub) $("#hubname").textContent = st.project ? st.project.name : "Manuscripts";
+  if (st.mode === "home" || st.mode === "setup") {
+    $("#hubhome").hidden = false;
+    $("#comparebar").hidden = true;
+    if (Q.open) toggleQueue(false);
+    if (F.open) toggleOutline(false);
+    if (S.waitNotice || S.origNotice) { S.waitNotice = false; S.origNotice = false; notice(""); }
+    if (st.mode === "home") renderHubHome();
+    else renderHubSetup(st.project);
+    return;
+  }
+  $("#hubhome").hidden = true;
   $("#mode").textContent = MODE[st.mode];
   $("#mode").className = `badge ${st.mode}`;
   const r = st.round;
@@ -1637,9 +1657,10 @@ document.addEventListener("click", e => {
 
 // ------------------------------------------------------------------ round lifecycle GUI
 
-const roundbox = $("#roundbox"), preflightbox = $("#preflightbox"), comparebox = $("#comparebox");
+const roundbox = $("#roundbox"), preflightbox = $("#preflightbox"), comparebox = $("#comparebox"),
+  hubbox = $("#hubbox"), browsebox = $("#browsebox");
 
-for (const dlg of [roundbox, preflightbox, comparebox]) {
+for (const dlg of [roundbox, preflightbox, comparebox, hubbox, browsebox]) {
   dlg.addEventListener("click", e => { if (e.target === dlg) dlg.close(); });
 }
 for (const btn of $$("[data-close]")) {
@@ -2184,6 +2205,262 @@ function exitCompare() {
   draw();
 }
 
+// ------------------------------------------------------------------ multi-manuscript hub
+
+const HUB = { query: "", editId: false };
+
+$("#hubbtn").onclick = () => {
+  if (S.st && (S.st.mode === "home" || S.st.mode === "setup")) {
+    if (S.st.mode === "setup") selectProject(null);
+    else renderHubHome();
+  } else {
+    openHubBox();
+  }
+};
+
+function shortPath(p, home) {
+  return home && p && p.startsWith(home) ? "~" + p.slice(home.length) : (p || "");
+}
+
+async function selectProject(path) {
+  try {
+    await api("/api/projects/select", { path }, path ? "Opening manuscript…" : "Returning to Manuscripts…");
+    if (hubbox.open) hubbox.close();
+    if (browsebox.open) browsebox.close();
+    S.compare = null;
+    $("#comparebar").hidden = true;
+    await load(true);
+  } catch (e) { fail(e); }
+}
+
+async function openTutorialProject(btn) {
+  const old = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "Opening…"; }
+  try {
+    await api("/api/projects/tutorial", {}, "Preparing practice tutorial…");
+    if (hubbox.open) hubbox.close();
+    S.compare = null;
+    $("#comparebar").hidden = true;
+    await load(true);
+  } catch (e) { fail(e); } finally {
+    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = old; }
+  }
+}
+
+function projectCard(p, home, curPath, inModal = false) {
+  const isCur = curPath && p.path === curPath;
+  const r = p.active_round;
+  const badge = r ? el("span", { class: `pill ${r.status}` }, `${r.status}: ${r.id}`)
+    : p.initialized ? el("span", { class: "pill" }, p.branch || "ready")
+    : el("span", { class: "pill" }, "not set up");
+  const filesTxt = p.files && p.files.length ? p.files.slice(0, 3).join(", ") + (p.files.length > 3 ? ` +${p.files.length - 3}` : "") : "";
+  const metaParts = [
+    filesTxt || null,
+    p.rounds_count ? `${p.rounds_count} round${p.rounds_count === 1 ? "" : "s"}` : null,
+    !r && p.branch ? `branch ${p.branch}` : null,
+  ].filter(Boolean);
+  return el("div", { class: `hub-card${isCur ? " is-cur" : ""}` },
+    el("div", { class: "hub-card-top" },
+      el("div", { class: "hub-card-title" }, p.title || p.name),
+      badge),
+    el("div", { class: "hub-card-path", title: p.path }, shortPath(p.path, home)),
+    metaParts.length ? el("div", { class: "hub-card-meta" }, metaParts.join(" · ")) : null,
+    el("div", { class: "hub-card-acts" },
+      isCur ? el("span", { class: "muted small" }, "Currently open")
+        : el("button", { class: p.initialized ? "primary" : "", onclick: () => selectProject(p.path) },
+            p.initialized ? "Open" : "Set up & open…"),
+      !inModal && p.recent && !isCur ? el("button", { class: "hub-forget", title: "Remove from recent list",
+        onclick: async () => { await api("/api/projects/forget", { path: p.path }); renderHubHome(); } }, "×") : null));
+}
+
+async function renderHubHome() {
+  const host = $("#hubhome");
+  let data;
+  try { data = await api("/api/projects", undefined, "Scanning manuscripts…"); }
+  catch (e) { host.replaceChildren(el("div", { class: "dlg-warn" }, e.message)); return; }
+  const home = data.home;
+
+  const searchIn = el("input", { type: "search", class: "hub-search", placeholder: "Filter manuscripts by name, path, or branch…", value: HUB.query });
+  const idSlot = el("div", {});
+  const listsSlot = el("div", { style: "display:flex;flex-direction:column;gap:14px" });
+
+  const paintId = () => {
+    const id = data.identity || {};
+    if (HUB.editId || !id.configured) {
+      const nIn = el("input", { type: "text", class: "dlg-input", placeholder: "Your full name (e.g. Barry W. Brook)", value: id.name || "" });
+      const iIn = el("input", { type: "text", class: "dlg-input", placeholder: "Initials (auto if blank)", value: id.initials || "" });
+      const sIn = el("input", { type: "text", class: "dlg-input", placeholder: "Default review statement (optional)", value: id.statement || "" });
+      idSlot.replaceChildren(el("section", { class: "dlg-sec" },
+        el("h3", {}, id.configured ? "Your identity" : "Set your identity (shown on your edits and comments)"),
+        el("div", { class: "dlg-form" },
+          el("label", {}, "Name"), nIn,
+          el("label", {}, "Initials"), iIn,
+          el("label", {}, "Statement"), sIn),
+        el("div", { class: "dlg-acts" },
+          el("button", { class: "primary", onclick: async () => {
+            if (!nIn.value.trim()) { notice("Enter your name.", 5000); nIn.focus(); return; }
+            try {
+              const saved = await api("/api/identity", { name: nIn.value.trim(), initials: iIn.value.trim(), statement: sIn.value.trim() }, "Saving identity…");
+              data.identity = saved;
+              HUB.editId = false;
+              notice(`Saved identity: ${saved.name} (${saved.initials}).`, 5000);
+              paintId();
+            } catch (e) { fail(e); }
+          } }, "Save identity"),
+          id.configured ? el("button", { onclick: () => { HUB.editId = false; paintId(); } }, "Cancel") : null)));
+    } else {
+      idSlot.replaceChildren(el("div", { class: "hub-idbar" },
+        el("span", {}, el("b", {}, `${id.name} (${id.initials})`), " · ", el("span", { class: "muted" }, id.statement || "")),
+        el("button", { onclick: () => { HUB.editId = true; paintId(); } }, "Edit identity")));
+    }
+  };
+
+  const paintLists = () => {
+    const q = HUB.query.trim().toLowerCase();
+    const match = p => !q || (p.title || "").toLowerCase().includes(q) || p.name.toLowerCase().includes(q)
+      || p.path.toLowerCase().includes(q) || (p.branch || "").toLowerCase().includes(q);
+    const configured = (data.configured || []).filter(match);
+    const candidates = (data.candidates || []).filter(match);
+    listsSlot.replaceChildren(...[
+      el("section", { class: "dlg-sec" },
+        el("h3", {}, `Active & recent manuscripts (${configured.length})`),
+        configured.length
+          ? el("div", { class: "hub-grid" }, ...configured.map(p => projectCard(p, home, data.current)))
+          : el("div", { class: "muted" }, "No matching manuscripts. Click Open folder… to pick a git repository, or try the Practice tutorial.")),
+      candidates.length ? el("section", { class: "dlg-sec" },
+        el("h3", {}, `Other git repositories with manuscripts (${candidates.length})`),
+        el("div", { class: "hub-grid" }, ...candidates.map(p => projectCard(p, home, data.current)))) : null,
+    ].filter(Boolean));
+  };
+
+  searchIn.addEventListener("input", () => { HUB.query = searchIn.value; paintLists(); });
+
+  const rootsIn = el("input", { type: "text", class: "dlg-input", value: (data.roots || []).join(", "), placeholder: "~/work, ~/papers, ~/git" });
+  const rootsSec = el("details", { class: "dlg-details" },
+    el("summary", {}, `Scanned folders (${(data.roots || []).map(r => shortPath(r, home)).join(", ") || "none"})`),
+    el("div", { class: "dlg-row" },
+      el("div", { style: "flex: 1 1 260px" }, rootsIn),
+      el("button", { onclick: async () => {
+        const list = rootsIn.value.split(",").map(x => x.trim()).filter(Boolean);
+        try { await api("/api/projects/roots", { roots: list }, "Saving folders…"); renderHubHome(); }
+        catch (e) { fail(e); }
+      } }, "Save & rescan")));
+
+  paintId();
+  paintLists();
+  host.replaceChildren(
+    el("div", { class: "hub-hero" },
+      el("h1", {}, "Manuscripts"),
+      el("div", { class: "hub-tools" },
+        el("button", { class: "primary", onclick: () => openBrowseBox() }, "Open folder…"),
+        el("button", { onclick: ev => openTutorialProject(ev.currentTarget) }, "Practice tutorial"),
+        el("button", { onclick: () => renderHubHome() }, "Rescan"))),
+    idSlot,
+    searchIn,
+    listsSlot,
+    rootsSec);
+}
+
+async function renderHubSetup(project) {
+  const host = $("#hubhome");
+  host.replaceChildren(el("p", { class: "loading" }, `Scanning ${project.name} for manuscript files…`));
+  let info;
+  try { info = await api("/api/projects/detect", { path: project.path }, "Detecting manuscript files…"); }
+  catch (e) {
+    host.replaceChildren(
+      el("div", { class: "dlg-sec" },
+        el("h3", {}, `Set up ${project.name}`),
+        el("div", { class: "dlg-warn" }, e.message),
+        el("div", { class: "dlg-acts" }, el("button", { onclick: () => selectProject(null) }, "Back to Manuscripts"))));
+    return;
+  }
+  const picked = new Set(info.files || []);
+  const allFiles = [...new Set([...(info.files || []), ...(info.candidates || [])])];
+  const boxes = allFiles.map(rel => {
+    const cb = el("input", { type: "checkbox" });
+    cb.checked = picked.has(rel);
+    cb.onchange = () => { cb.checked ? picked.add(rel) : picked.delete(rel); };
+    return el("label", {}, cb, rel);
+  });
+  host.replaceChildren(
+    el("div", { class: "hub-hero" },
+      el("h1", {}, `Set up scrivmark in ${project.name}`),
+      el("button", { onclick: () => selectProject(null) }, "← Back to Manuscripts")),
+    el("section", { class: "dlg-sec" },
+      el("h3", {}, "Manuscript files (in reading order)"),
+      el("div", { class: "muted small" },
+        `Path: ${project.path}` + (info.source ? ` · detected from ${info.source}` : "")
+        + (info.bibliography && info.bibliography.length ? ` · bibliography: ${info.bibliography.join(", ")}` : "")),
+      boxes.length ? el("div", { class: "setup-files" }, ...boxes)
+        : el("div", { class: "dlg-warn" }, "No Markdown, Quarto or LaTeX files were detected in this repository."),
+      el("div", { class: "dlg-acts" },
+        el("button", { class: "primary", onclick: async ev => {
+          const chosen = allFiles.filter(f => picked.has(f));
+          if (!chosen.length) { notice("Select at least one manuscript file.", 5000); return; }
+          const btn = ev.currentTarget, old = btn.textContent;
+          btn.disabled = true; btn.textContent = "Setting up…";
+          try {
+            await api("/api/projects/init", { path: project.path, files: chosen }, "Writing scrivmark.toml…");
+            await load(true);
+            notice(`Set up scrivmark.toml in ${project.name}.`, 6000);
+          } catch (e) { fail(e); } finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = old; } }
+        } }, "Save scrivmark.toml & open"),
+        el("button", { onclick: () => selectProject(null) }, "Cancel"))));
+}
+
+async function openHubBox() {
+  const body = $("#hubbody");
+  body.replaceChildren(el("p", { class: "loading" }, "Loading manuscripts…"));
+  if (!hubbox.open) hubbox.showModal();
+  let data;
+  try { data = await api("/api/projects", undefined, "Loading manuscripts…"); }
+  catch (e) { body.replaceChildren(el("div", { class: "dlg-warn" }, e.message)); return; }
+  const configured = data.configured || [];
+  body.replaceChildren(...[
+    el("div", { class: "dlg-acts" },
+      el("button", { class: "primary", onclick: () => { hubbox.close(); selectProject(null); } }, "All manuscripts (Home)"),
+      el("button", { onclick: () => { hubbox.close(); openBrowseBox(); } }, "Open folder…"),
+      el("button", { onclick: ev => openTutorialProject(ev.currentTarget) }, "Practice tutorial")),
+    el("section", { class: "dlg-sec" },
+      el("h3", {}, `Recent & configured (${configured.length})`),
+      configured.length
+        ? el("div", { class: "hub-grid" }, ...configured.slice(0, 12).map(p => projectCard(p, data.home, data.current, true)))
+        : el("div", { class: "muted small" }, "No configured manuscripts yet.")),
+  ].filter(Boolean));
+}
+
+async function openBrowseBox(dir = null) {
+  const body = $("#browsebody");
+  body.replaceChildren(el("p", { class: "loading" }, "Loading folders…"));
+  if (!browsebox.open) browsebox.showModal();
+  let b;
+  try {
+    const qs = dir ? `?dir=${encodeURIComponent(dir)}` : "";
+    b = await api(`/api/projects/browse${qs}`, undefined, "Loading folders…");
+  } catch (e) { body.replaceChildren(el("div", { class: "dlg-warn" }, e.message)); return; }
+  const pathIn = el("input", { type: "text", class: "dlg-input", value: b.path, "aria-label": "Folder path" });
+  const goPath = () => {
+    const v = pathIn.value.trim();
+    if (v) openBrowseBox(v);
+  };
+  pathIn.addEventListener("keydown", e => { if (e.key === "Enter") goPath(); });
+  const rows = (b.dirs || []).map(d => el("li", {},
+    el("button", { class: "b-dir", onclick: () => openBrowseBox(d.path) }, `📁 ${d.name}`),
+    d.initialized ? el("span", { class: "pill open" }, "scrivmark")
+      : d.is_git ? el("span", { class: "pill" }, "git") : null,
+    d.is_git ? el("button", { class: d.initialized ? "primary small" : "small", onclick: () => selectProject(d.path) },
+      d.initialized ? "Open" : "Set up") : null));
+  body.replaceChildren(...[
+    el("div", { class: "dlg-row" },
+      b.parent ? el("button", { onclick: () => openBrowseBox(b.parent) }, "↑ Up") : null,
+      el("div", { style: "flex: 1 1 220px" }, pathIn),
+      el("button", { onclick: goPath }, "Go"),
+      b.is_git ? el("button", { class: "primary", onclick: () => selectProject(b.path) }, b.initialized ? "Open this repo" : "Set up this repo") : null),
+    rows.length ? el("ul", { class: "browse-list" }, ...rows)
+      : el("div", { class: "muted small" }, "No subfolders here."),
+  ].filter(Boolean));
+}
+
 // ------------------------------------------------------------------ reading tab
 
 const link = new BroadcastChannel("scrivmark-follow");
@@ -2214,7 +2491,9 @@ link.onmessage = e => {
 
 document.addEventListener("keydown", e => {
   if (e.target.closest("textarea, input, select") || e.metaKey || e.ctrlKey || e.altKey) return;
-  if (roundbox.open || preflightbox.open || comparebox.open || $("#helpbox").open || zoombox.open) return;
+  if (roundbox.open || preflightbox.open || comparebox.open || hubbox.open || browsebox.open || $("#helpbox").open || zoombox.open) return;
+  if (e.key === "m" && S.st && S.st.hub) { openHubBox(); return; }
+  if (S.st && (S.st.mode === "home" || S.st.mode === "setup")) return;
   if (e.key === "j") step(1);
   if (e.key === "k") step(-1);
   if (e.key === "?") $("#helpbox").showModal();
