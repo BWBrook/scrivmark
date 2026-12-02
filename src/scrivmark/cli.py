@@ -269,8 +269,8 @@ def tutorial(target: Annotated[Path, typer.Argument(help="Folder to create.")] =
     ensure_ignored(target)
     g("init", "-q", "-b", "main")
     g("add", "-A")
-    g("-c", "user.name=Sam Student", "-c", "user.email=sam@example.org", "commit", "-q",
-      "--author", "Sam Student <sam@example.org>", "-m", "Draft of the wombat burrow note")
+    g("-c", "user.name=Sam Student", "-c", "user.email=sam@example.org", "-c", "commit.gpgsign=false",
+      "commit", "-q", "--author", "Sam Student <sam@example.org>", "-m", "Draft of the wombat burrow note")
     typer.echo(f"Practice manuscript ready in {target}\n\nNext:\n  cd {target}\n  scrivmark start\n  scrivmark serve\n\n"
                "The walk-through is in TUTORIAL.md in that folder, and at\n"
                "https://github.com/BWBrook/scrivmark/blob/main/src/scrivmark/tutorial/TUTORIAL.md")

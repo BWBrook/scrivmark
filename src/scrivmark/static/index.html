@@ -18,8 +18,12 @@
     <span id="counts" class="muted" aria-live="polite"></span>
     <button id="prev" title="Previous item (k)">↑</button>
     <button id="next" title="Next change or comment (j)">↓</button>
+    <select id="markup" aria-label="Markup view" title="Switch how tracked changes and comments are displayed">
+      <option value="all">All markup</option>
+      <option value="simple">Simple markup</option>
+      <option value="none">No markup</option>
+    </select>
     <button id="queuebtn" title="Everything in this round, filtered (q)" aria-expanded="false" aria-controls="queue">Items</button>
-    <button id="readtab" title="Open the manuscript as it now reads, without tracked changes, in another tab that follows this one">Reading view ↗</button>
     <button id="help" title="How this works">?</button>
   </div>
 </header>
@@ -40,6 +44,7 @@
     <button id="qclose" title="Close (q or Esc)">Close</button>
   </div>
   <div id="qstatus" class="muted small" hidden></div>
+  <div id="qbulk" hidden></div>
   <div id="qfilters" role="group" aria-label="Show"></div>
   <ol id="qlist"></ol>
 </aside>
@@ -65,9 +70,8 @@
     <li><b>Comment:</b> select some text, then press <i>Comment</i>.</li>
     <li><b>Edit:</b> hover over a paragraph and press ✎ to edit its Markdown in place.</li>
     <li><b>Ask your agent:</b> select text and tell Claude or Codex “look at my selection”, or press <i>Ask agent</i>. Asks stay in the margin, in blue, only for you; tell your agent “check my asks” whenever you like, and its answers appear on the cards. <i>Comment from this</i> turns an answer into a comment for the author.</li>
-    <li><b>Authors</b> click a change (or Tab to it and press Enter) to accept or reject it. A decision can be undone from the message that follows, or with <code>scrivmark undo</code>.</li>
-    <li><b>Signing off:</b> once the authors have responded, the reviewer sees what they decided and why. Reply, resolve or reopen comments, or open Items and press <i>Contest…</i> on a decision to send it back with a reason. Then run <code>scrivmark close</code>, or <code>scrivmark return</code> to hand it back. While the other side holds the round, the page is read-only and says so.</li>
-    <li><b>Reading view</b> opens the manuscript as it now reads, every edit in and nothing marked, in its own tab. It follows your place here; click a passage there to come back to it here.</li>
+    <li><b>Decide tracked changes:</b> click any <del>deleted</del>/<ins>inserted</ins> change (or Tab to it and press Enter, or use the <b>Items</b> drawer) to <b>Accept</b> or <b>Reject</b> it one by one, or use the bulk buttons at the top or bottom. In Reviewing mode, accepting keeps your edit and hides its redline (still sent on return), and rejecting restores the original text. Any decision can be undone from the toast or from Items (<i>Show done</i>).</li>
+    <li><b>Markup view:</b> switch between <i>All markup</i>, <i>Simple markup</i> (clean text with left change bars + comments), and <i>No markup</i> (clean reading view in this tab). Need a synced second tab on another monitor? <a href="/read" target="scrivmark-read">Open clean reading tab ↗</a>.</li>
     <li><b>Items</b> lists every change, comment, draft and ask, by section, with filters; click one to go to it.</li>
     <li><b>Keys:</b> <kbd>j</kbd>/<kbd>k</kbd> move through everything still unresolved, including changes outside the running text; <kbd>q</kbd> opens the list of items.</li>
   </ul>

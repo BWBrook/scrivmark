@@ -5,6 +5,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const doc = $("#doc"), margin = $("#margin"), tool = $("#tool"), pop = $("#pop");
 const GENERATED = "span.citation, a.scrv-xref, .scrv-eqno, math, .scrv-unresolved, a.footnote-ref";
+const OPAQUE = "span.citation, a.scrv-xref, math, .scrv-unresolved, a.footnote-ref";
 const HISTORICAL = ".scrv-del, .scrv-old, .edit";
 const PLACEHOLDER = "￼";
 
@@ -182,6 +183,64 @@ function contestLines(c) {
 function newTag() { return el("span", { class: "newtag" }, "new"); }
 
 function pending() { return S.st.changes.filter(c => c.state === "pending"); }
+function acceptedLive() { return S.st.mode === "reviewer" ? S.st.changes.filter(c => c.state === "accepted") : []; }
+function canDecide() { return S.st.mode === "author" || S.st.mode === "reviewer"; }
+
+let autoNext = false;
+try { autoNext = localStorage.getItem("scrivmark-autonext") === "on"; } catch { autoNext = false; }
+
+function setMarkup(val) {
+  const v = ["all", "simple", "none"].includes(val) ? val : "all";
+  document.body.dataset.markup = v;
+  const sel = $("#markup");
+  if (sel && sel.value !== v) sel.value = v;
+  try { localStorage.setItem("scrivmark-markup", v); } catch { /* ignore */ }
+  if (S.st) requestAnimationFrame(() => layoutMargin());
+}
+try { setMarkup(localStorage.getItem("scrivmark-markup") || "all"); } catch { setMarkup("all"); }
+$("#markup").addEventListener("change", e => setMarkup(e.target.value));
+
+function canApplyDraft(d) {
+  return d.wording !== null && !!d.line && d.where && d.where.state === "ok"
+    && d.where.how !== "edited" && d.current === d.anchor.exact;
+}
+
+function draftPlan(drafts) {
+  const ready = drafts.filter(d => d.wording === null || canApplyDraft(d));
+  const blocked = drafts.filter(d => d.wording !== null && !canApplyDraft(d));
+  const blockedComments = blocked.filter(d => d.body && d.body.trim());
+  const apply = ready.filter(d => d.wording !== null).length;
+  return { ready, blocked, blockedComments, apply };
+}
+
+function draftBulkButtons(drafts, shown) {
+  const p = draftPlan(drafts);
+  const btns = [];
+  if (p.ready.length) {
+    const label = p.blocked.length
+      ? `Approve ${p.ready.length} ready draft${p.ready.length === 1 ? "" : "s"}`
+      : `Approve all ${p.ready.length} draft${p.ready.length === 1 ? "" : "s"}`;
+    btns.push(el("button", { class: "primary", onclick: ev => approveAllDrafts(drafts, shown, ev.currentTarget, false) }, label));
+  } else if (p.blockedComments.length) {
+    const n = p.blockedComments.length;
+    btns.push(el("button", { class: "primary", onclick: ev => approveAllDrafts(drafts, shown, ev.currentTarget, true) },
+      `Keep ${n === 1 ? "comment only" : `${n} comments only`}`));
+  }
+  btns.push(el("button", { class: "danger", onclick: ev => dropAllDrafts(drafts, shown, ev.currentTarget) },
+    drafts.length === 1 ? "Drop draft" : "Drop all"));
+  return btns;
+}
+
+function liveEditCount() {
+  const marks = $$(".scrv-del, .scrv-ins, .scrv-old, .scrv-ins-block", doc);
+  let n = 0;
+  for (let i = 0; i < marks.length; i++) {
+    const m = marks[i], next = marks[i + 1];
+    if (m.matches(".scrv-del") && next && next.matches(".scrv-ins") && m.nextElementSibling === next) i++;
+    n++;
+  }
+  return n;
+}
 
 function draw() {
   const st = S.st;
@@ -196,6 +255,7 @@ function draw() {
   if (S.waitNotice && st.mode !== "waiting") { S.waitNotice = false; notice(""); }
   if (r) stmt.textContent = r.statement;
   doc.innerHTML = st.html;
+  if (canDecide() && pending().length) doc.append(changesBulkBar(pending(), st.mode));
   if (st.mode === "reviewer" && st.drafts.length) doc.append(keepAllBar(st.drafts));
   decorate();
   drawOther();
@@ -205,49 +265,101 @@ function draw() {
     S.waitNotice = true;
     notice(`${WAITING[r.status] || "Not your turn."} This page is read-only and updates when the round comes back to you.`);
   } else if (st.warnings.length) notice("pandoc: " + st.warnings.join(" "), 10000);
-  requestAnimationFrame(() => { buildMargin(); if (Q.open) { drawQueue(); queueStatus(); } });
+  requestAnimationFrame(() => {
+    buildMargin();
+    if (Q.open) { drawQueue(); queueStatus(); }
+    if (S.advanceNext) {
+      S.advanceNext = false;
+      const nxt = $("[data-c][tabindex]", doc);
+      if (nxt) { nxt.scrollIntoView({ block: "center", behavior: "smooth" }); nxt.focus({ preventScroll: true }); openDecision(nxt); }
+    }
+  });
 }
 
 function drawCounts() {
   const st = S.st, open = st.threads.filter(t => t.status === "open").length;
+  const p = pending().length, acc = acceptedLive().length;
   let txt = `${open} open comment${open === 1 ? "" : "s"}`;
-  if (st.mode === "reviewer" && st.drafts.length) txt += ` · ${st.drafts.length} draft${st.drafts.length === 1 ? "" : "s"}`;
+  if (st.mode === "reviewer") {
+    const editPart = p ? `${p} tracked edit${p === 1 ? "" : "s"}${acc ? ` (${acc} accepted)` : ""}`
+      : acc ? `${acc} accepted edit${acc === 1 ? "" : "s"}` : "";
+    if (editPart) txt = editPart + " · " + txt;
+    if (st.drafts.length) txt += ` · ${st.drafts.length} agent draft${st.drafts.length === 1 ? "" : "s"}`;
+  }
   const asks = st.asks.length;
   if (asks) txt += ` · ${asks} ask${asks === 1 ? "" : "s"}`;
   if (st.mode === "author") {
-    const p = pending().length;
     txt = `${p} change${p === 1 ? "" : "s"} to decide · ` + txt;
-  } else if (st.mode === "signoff" && pending().length) {
-    const p = pending().length;
+  } else if (st.mode === "signoff" && p) {
     txt = `${p} contested change${p === 1 ? "" : "s"} with the authors · ` + txt;
   }
   const fresh = st.threads.filter(t => t.new).length + st.changes.filter(c => c.new).length;
   if (fresh && st.mode !== "reviewer") txt += ` · ${fresh} new`;
   $("#counts").textContent = st.round ? txt : "";
   const hint = $("#hint");
-  let h = "";
-  if (st.mode === "reviewer") h = st.drafts.length
-    ? "Keep or drop each yellow draft before returning the review."
-    : "When you have finished, run `scrivmark return` to hand the review back.";
-  if (st.mode === "author" && !pending().length && !open) h = "Everything is decided. Run `scrivmark close` to merge the review.";
-  if (st.mode === "signoff") h = "Reply, resolve or reopen comments, and contest any decision from Items. Then run `scrivmark close`, or `scrivmark return` to send it back to the authors.";
-  hint.textContent = h;
-  hint.hidden = !h;
+  const shown = st.rev;
+  const rows = [];
+  if (st.mode === "reviewer") {
+    if (p) {
+      rows.push(el("div", { class: "hint-row" },
+        el("span", { class: "hint-text" },
+          `${p} tracked edit${p === 1 ? "" : "s"} — click any edit inline (or open Items) to accept or reject one by one, or decide all:`),
+        el("span", { class: "hint-acts" },
+          el("button", { class: "primary", onclick: ev => decideAll("accept", p, shown, ev.currentTarget) }, `Accept all ${p}`),
+          el("button", { class: "danger", onclick: ev => decideAll("reject", p, shown, ev.currentTarget) }, `Reject all ${p}`),
+          acc ? el("button", { onclick: () => undo("all") }, `Undo accepted (${acc})`) : null)));
+    } else if (acc) {
+      rows.push(el("div", { class: "hint-row" },
+        el("span", { class: "hint-text" }, `${acc} accepted edit${acc === 1 ? "" : "s"} hidden from redline (still included when you return the round).`),
+        el("span", { class: "hint-acts" }, el("button", { onclick: () => undo("all") }, `Undo accepted (${acc})`))));
+    }
+    if (st.drafts.length) {
+      const dp = draftPlan(st.drafts);
+      const detail = [
+        dp.apply ? `${dp.apply} with text edit${dp.apply === 1 ? "" : "s"}` : null,
+        dp.blocked.length ? `${dp.blocked.length} edit${dp.blocked.length === 1 ? "" : "s"} blocked by later changes` : null,
+      ].filter(Boolean).join(", ");
+      rows.push(el("div", { class: "hint-row" },
+        el("span", { class: "hint-text" },
+          `${st.drafts.length} pending agent draft${st.drafts.length === 1 ? "" : "s"} (lavender — private until approved${detail ? `; ${detail}` : ""}).`),
+        el("span", { class: "hint-acts" }, ...draftBulkButtons(st.drafts, shown))));
+    } else if (!p && !acc) {
+      rows.push(el("div", { class: "hint-row" },
+        el("span", { class: "hint-text" }, "All edits and comments are live on this review branch. When you have finished, run `scrivmark return` to hand the review back.")));
+    }
+  } else if (st.mode === "author" && p) {
+    rows.push(el("div", { class: "hint-row" },
+      el("span", { class: "hint-text" }, `${p} tracked change${p === 1 ? "" : "s"} to decide — click any edit inline (or open Items) to accept or reject, or decide all:`),
+      el("span", { class: "hint-acts" },
+        el("button", { class: "primary", onclick: ev => decideAll("accept", p, shown, ev.currentTarget) }, `Accept all ${p}`),
+        el("button", { class: "danger", onclick: ev => decideAll("reject", p, shown, ev.currentTarget) }, `Reject all ${p}`))));
+  } else if (st.mode === "author" && !open) {
+    rows.push(el("div", { class: "hint-row" },
+      el("span", { class: "hint-text" }, "Everything is decided. Run `scrivmark close` to merge the review, or `scrivmark respond` to hand it back for sign-off.")));
+  } else if (st.mode === "signoff") {
+    rows.push(el("div", { class: "hint-row" },
+      el("span", { class: "hint-text" }, "Reply, resolve or reopen comments, and contest any decision from Items. Then run `scrivmark close`, or `scrivmark return` to send it back to the authors.")));
+  }
+  hint.replaceChildren(...rows);
+  hint.hidden = !rows.length;
 }
 
 function reasonInput() {
   return el("input", { type: "text", class: "reason", placeholder: "Reason (optional)", "aria-label": "Reason for the decision (optional)" });
 }
 
-function decisionButtons(c, reason) {
+function decisionButtons(c, reason, advance = false) {
   const why = () => (reason && reason.value.trim()) || undefined;
+  const revMode = S.st.mode === "reviewer";
   return [
-    el("button", { class: "primary", onclick: () => decide(c.id, "accept", why()) }, "Accept"),
-    el("button", { onclick: () => decide(c.id, "reject", why()) }, "Reject")];
+    el("button", { class: "primary", title: revMode ? "Keep this edit and hide its redline" : "Accept this change",
+      onclick: () => decide(c.id, "accept", why(), advance) }, "Accept"),
+    el("button", { class: "danger", title: "Reject this edit and restore the original text",
+      onclick: () => decide(c.id, "reject", why(), advance) }, "Reject")];
 }
 
 function decisionActs(c) {
-  const reason = reasonInput();
+  const reason = S.st.mode === "author" ? reasonInput() : null;
   return el("div", { class: "acts" }, reason, ...decisionButtons(c, reason));
 }
 
@@ -260,7 +372,7 @@ function drawOther() {
     ...unplaced.map(c => el("div", { class: "row other", "data-q": c.id, tabindex: "-1" },
       el("div", { class: "what" }, el("div", { class: "muted small" }, `${c.id} · ${c.file} · not shown in the running text`),
         el("pre", { class: "diff-old" }, c.base || "(nothing)"), el("pre", { class: "diff-new" }, c.reviewer || "(removed)"), ...contestLines(c)),
-      st.mode === "author" ? decisionActs(c) : null)),
+      canDecide() ? decisionActs(c) : null)),
     ...files.map(c => el("div", { class: "row", "data-q": c.state === "pending" ? c.id : null, tabindex: "-1" },
       el("div", { class: "what" }, `${c.id} · ${c.reviewer} — ${c.state}`,
         el("div", { class: "muted small" }, `To inspect: git diff ${st.round.base.slice(0, 8)} ${(st.round.returned || "").slice(0, 8)} -- ${c.file}`)),
@@ -290,17 +402,18 @@ function decorate() {
         onclick: e => { e.stopPropagation(); startEdit(b); } }, "✎"));
     }
   }
-  if (S.st.mode === "author" || S.st.mode === "signoff") {
+  if (S.st.mode === "reviewer" || S.st.mode === "author" || S.st.mode === "signoff") {
     const ids = new Set(pending().map(c => c.id));
     for (const x of $$("[data-c]", doc)) {
       if (!x.dataset.c.split(" ").some(id => ids.has(id))) continue;
       x.tabIndex = 0;
       x.setAttribute("role", "button");
-      x.setAttribute("aria-label", S.st.mode === "author" ? "Tracked change: press Enter to accept or reject"
+      x.setAttribute("aria-label", canDecide() ? "Tracked change: press Enter to accept or reject"
         : "Contested change: press Enter to see why");
     }
   }
-  for (const t of [...S.st.threads, ...S.st.drafts]) if (t.line) highlight(t);
+  for (const t of S.st.threads) if (t.line) highlight(t);
+  for (const d of S.st.drafts) if (d.line) highlight(d, "draft");
   for (const a of S.st.asks) if (a.line) highlight(a, "ask");
 }
 
@@ -321,15 +434,15 @@ function highlight(t, kind = "") {
   const block = findBlock(t.anchor.file, t.line[0]);
   if (!block) return;
   const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, {
-    acceptNode: n => n.parentElement.closest(HISTORICAL) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+    acceptNode: n => n.parentElement.closest(`${HISTORICAL}, .scrv-eqno`) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
   });
   let text = "", n, opaqueAt = null;
   const map = [];
   const TYPO = { "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-", "\u00a0": " ", "\u2026": "..." };
   while ((n = walker.nextNode())) {
-    const opaque = n.parentElement.closest("math, .citation");
+    const opaque = n.parentElement.closest(OPAQUE);
     if (opaque) {
-      if (opaque !== opaqueAt) { text += "\u0000"; map.push([n, 0]); opaqueAt = opaque; }
+      if (opaque !== opaqueAt) { text += PLACEHOLDER; map.push([opaque, -1]); opaqueAt = opaque; }
       continue;
     }
     opaqueAt = null;
@@ -344,15 +457,18 @@ function highlight(t, kind = "") {
       }
     }
   }
-  const hl = t.hl;
-  const occurrences = needle => { const at = []; for (let i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + 1)) at.push(i); return at; };
-  const found = hl && hl.text ? occurrences(hl.text) : [];
-  const at = found.length && found.length === hl.count ? found[hl.nth] : -1;
-  const needle = hl ? hl.text : "";
-  if (at === undefined || at < 0) { block.classList.add("block-hl"); t._mark = block; return; }
-  const byNode = new Map();
-  for (let k = at; k < at + needle.length; k++) {
+  const matchSpec = spec => {
+    if (!spec || !spec.text) return null;
+    const at = [];
+    for (let i = text.indexOf(spec.text); i >= 0; i = text.indexOf(spec.text, i + 1)) at.push(i);
+    return at.length && at.length === spec.count ? { start: at[spec.nth], len: spec.text.length } : null;
+  };
+  const hit = matchSpec(t.hl) || matchSpec(t.hl && t.hl.fallback);
+  if (!hit) { block.classList.add("block-hl"); t._mark = block; return; }
+  const byNode = new Map(), opaques = [];
+  for (let k = hit.start; k < hit.start + hit.len; k++) {
     const [node, off] = map[k];
+    if (off === -1) { opaques.push(node); continue; }
     const r = byNode.get(node) || [off, off];
     r[1] = off;
     byNode.set(node, r);
@@ -366,6 +482,14 @@ function highlight(t, kind = "") {
     try { range.surroundContents(m); } catch { continue; }
     m.addEventListener("click", ev => { ev.stopPropagation(); setActive(t.id); });
     first = first || m;
+  }
+  for (const o of opaques) {
+    o.classList.add("scrv-hl");
+    if (t.status === "resolved") o.classList.add("resolved");
+    if (kind) o.classList.add(kind);
+    o.dataset.t = t.id;
+    o.addEventListener("click", ev => { ev.stopPropagation(); setActive(t.id); });
+    first = first || o;
   }
   t._mark = first || block;
 }
@@ -441,13 +565,15 @@ function applyFold(c) {
 function fold(c, it) {
   const body = $(".body", c);
   if (!body) return;
-  const full = body.textContent, short = firstSentence(full);
+  const full = body.textContent.trim(), short = firstSentence(full);
   const replies = it.kind === "thread" ? it.messages.length - 1 : 0;
-  if (!full.trim() || (short === full.trim() && !replies && !$(".wording", c))) return;
-  body.after(el("span", { class: "short" }, short === full.trim() || short.endsWith("…") ? short : short + " …"));
+  const longWording = it.kind === "draft" && $(".wording", c) && $(".wording", c).textContent.length > 100;
+  if (!full || (short === full && !replies && !longWording)) return;
+  const trimmed = short === full || /[.?!…]$/.test(short) ? short : short + "…";
+  body.after(el("span", { class: "short" }, trimmed));
   const btn = el("button", { class: "foldbtn", "aria-expanded": "false",
     onclick: e => { e.stopPropagation(); toggleFold(it.id); } });
-  btn.dataset.more = replies ? `+${replies} ${replies === 1 ? "reply" : "replies"}` : "more";
+  btn.dataset.more = replies ? `+${replies} ${replies === 1 ? "reply" : "replies"}` : "Show more";
   const acts = $(".acts", c);
   acts ? acts.before(btn) : c.append(btn);
   c.classList.add("foldable");
@@ -493,15 +619,16 @@ function threadCard(t) {
   const orphan = !t.line;
   const c = el("div", { class: `card ${t.status}${orphan ? " orphan" : ""}`, tabindex: "-1" },
     t.new ? newTag() : null,
-    orphan ? el("div", { class: "tag" }, lostWhy(t)) : null,
+    orphan ? el("div", { class: "warn" }, lostWhy(t)) : null,
     quoteLine(t),
     ...t.messages.map(m => el("div", { class: "msg", "data-m": m.id },
-      (t.editable || []).includes(m.id)
-        ? el("button", { class: "msgedit", title: "Edit your comment (until the other side has seen it)",
-            onclick: e => { e.stopPropagation(); editMessage(c, t, m); } }, "Edit")
-        : null,
-      el("span", { class: "by" }, byline(m.by, m.agent)), el("span", { class: "body" }, m.body),
-      m.edited_at ? el("span", { class: "muted small" }, " (edited)") : null)),
+      el("div", { class: "msghead" },
+        el("span", { class: "by" }, byline(m.by, m.agent)),
+        (t.editable || []).includes(m.id)
+          ? el("button", { class: "msgedit", title: "Edit or delete your comment (until the other side has seen it)",
+              onclick: e => { e.stopPropagation(); editMessage(c, t, m); } }, "Edit")
+          : null),
+      el("span", { class: "body msgbody" }, m.body))),
     t.status === "resolved" && t.resolved_by
       ? el("div", { class: "muted small resolvedby" }, `resolved by ${byline(t.resolved_by.by, t.resolved_by.agent)}`) : null);
   if (!S.st.round || readonly()) return c;
@@ -523,15 +650,32 @@ function lostWhy(it) {
 
 function draftCard(d) {
   const shown = S.st.rev;
+  const hasWording = d.wording !== null;
+  const hasBody = !!(d.body && d.body.trim());
+  const applyOk = canApplyDraft(d);
+  const editedBlock = hasWording && d.line && !applyOk;
+  const kindLabel = hasWording && hasBody ? "Agent draft · comment + edit"
+    : hasWording ? "Agent draft · line edit"
+    : "Agent draft · comment only";
   const c = el("div", { class: "card draft", tabindex: "-1" },
-    el("div", { class: "tag" }, d.by ? `Draft from ${d.by}` : "Draft from your agent"),
-    d.line ? null : el("div", { class: "tag" }, lostWhy(d) + (d.wording !== null
-      ? ". Its edit can't be applied: make the change in the text yourself, then drop this draft." : "")),
+    el("div", { class: "tag" },
+      el("span", { class: "kindpill" }, kindLabel),
+      d.by ? el("span", {}, d.by) : null),
+    !d.line ? el("div", { class: "warn" }, lostWhy(d) + (hasWording
+      ? ". Its edit can't be applied automatically — edit the text yourself, keep comment only, or drop." : "")) : null,
+    editedBlock ? el("div", { class: "warn" }, "Passage was edited after this draft was written, so its proposed wording can't be applied automatically.") : null,
     quoteLine(d),
-    d.body ? el("div", { class: "msg" }, el("span", { class: "body" }, d.body)) : el("div", { class: "muted small" }, "Line edit, no comment"),
-    d.wording !== null ? el("div", { class: "wording", title: "Applied as an edit if kept" }, `→ ${d.wording || "(delete the passage)"}`) : null);
+    hasBody ? el("div", { class: "msg" }, el("span", { class: "body" }, d.body)) : el("div", { class: "muted small" }, "Line edit, no comment"),
+    hasWording ? el("div", { class: `wording${applyOk ? "" : " stale"}`, title: applyOk ? "Applied as a tracked edit if kept" : "Cannot be applied automatically because the passage changed" },
+      `→ ${d.wording || "(delete the passage)"}`) : null);
   c.append(el("div", { class: "acts" },
-    el("button", { class: "primary", onclick: e => { e.stopPropagation(); triage(d.id, "keep", undefined, undefined, shown); } }, d.wording !== null ? "Keep & apply" : "Keep"),
+    applyOk
+      ? el("button", { class: "primary", onclick: e => { e.stopPropagation(); triage(d.id, "keep", undefined, undefined, shown); } }, "Keep & apply")
+      : hasWording && hasBody
+        ? el("button", { class: "primary", onclick: e => { e.stopPropagation(); triage(d.id, "keep", undefined, undefined, shown, true); } }, "Keep comment only")
+        : !hasWording
+          ? el("button", { class: "primary", onclick: e => { e.stopPropagation(); triage(d.id, "keep", undefined, undefined, shown); } }, "Keep")
+          : null,
     el("button", { onclick: e => { e.stopPropagation(); editDraft(c, d); } }, "Edit"),
     el("button", { onclick: e => { e.stopPropagation(); triage(d.id, "drop", undefined, undefined, shown); } }, "Drop")));
   return c;
@@ -542,14 +686,15 @@ function askCard(a) {
   const c = el("div", { class: "card ask", tabindex: "-1" },
     el("div", { class: "tag" }, a.answer ? "Your agent answered" : "Question for your agent"),
     quoteLine(a),
-    el("div", { class: "msg" }, el("span", { class: "by" }, "You"), a.question),
-    a.answer ? el("div", { class: "msg answer" }, el("span", { class: "by" }, a.answered_by || "Agent"), a.answer)
+    el("div", { class: "msg" }, el("span", { class: "by" }, "You"), " ", a.question),
+    a.answer ? el("div", { class: "msg answer" }, el("span", { class: "by" }, a.answered_by || "Agent"), " ", a.answer)
       : el("div", { class: "muted small" }, "Not answered yet. In the chat, ask your agent to “check my asks”."),
     a.answer && a.wording != null ? el("div", { class: "wording", title: a.applied ? "Applied as an edit" : "Proposed wording" },
       a.applied ? `✓ Applied: ${a.wording || "(passage deleted)"}` : `→ ${a.wording || "(delete the passage)"}`) : null);
   c.append(el("div", { class: "acts" },
-    a.answer && a.wording != null && !a.applied ? el("button", { class: "primary", onclick: e => { e.stopPropagation(); applyAsk(a.id, shown); } }, "Apply wording") : null,
-    a.answer ? el("button", { class: a.wording != null && !a.applied ? "" : "primary", onclick: e => { e.stopPropagation(); askComment(c, a); } }, "Comment from this") : null,
+    a.answer && a.wording != null && !a.applied && S.st.mode !== "signoff"
+      ? el("button", { class: "primary", onclick: e => { e.stopPropagation(); applyAsk(a.id, shown); } }, "Apply wording") : null,
+    a.answer ? el("button", { class: a.wording != null && !a.applied && S.st.mode !== "signoff" ? "" : "primary", onclick: e => { e.stopPropagation(); askComment(c, a); } }, "Comment from this") : null,
     el("button", { onclick: e => { e.stopPropagation(); dismissAsk(a.id); } }, "Dismiss")));
   return c;
 }
@@ -634,17 +779,28 @@ function editMessage(card, t, m, restoring = false) {
   const row = $(`.msg[data-m="${m.id}"]`, card);
   if (!row || $("textarea", row)) return;
   const key = `msg:${t.id}:${m.id}`;
-  const mine = editing(key, { text: m.body }, m.body);
+  const mine = editing(key, { text: m.body, by: m.by || "", agent: m.agent || "" },
+    JSON.stringify([m.body, m.by || "", m.agent || ""]));
   const ta = composer(key, "text", "Comment");
+  const byIn = el("input", { type: "text", class: "who-by", placeholder: "Name / initials",
+    "aria-label": "Commenter name or initials", value: S.compose[key].by ?? "" });
+  const agIn = el("input", { type: "text", class: "who-agent", placeholder: "Agent / collaborator (optional)",
+    "aria-label": "Agent or collaborator (optional)", value: S.compose[key].agent ?? "" });
+  byIn.addEventListener("input", () => { if (S.compose[key]) { S.compose[key].by = byIn.value; saveWork(false, `compose|${key}`); } });
+  agIn.addEventListener("input", () => { if (S.compose[key]) { S.compose[key].agent = agIn.value; saveWork(false, `compose|${key}`); } });
   const save = async () => {
+    if (!byIn.value.trim()) { notice("Commenter name cannot be empty.", 6000); return; }
     if (!ta.value.trim()) { notice("A comment needs some text.", 6000); return; }
     try {
-      await api("/api/message", { thread: t.id, message: m.id, body: ta.value, rev: mine.rev });
+      await api("/api/message", { thread: t.id, message: m.id, body: ta.value, by: byIn.value, agent: agIn.value, rev: mine.rev });
       delete S.compose[key]; touched.add(`compose|${key}`);
     } catch (e) { fail(e); }
   };
-  ta.addEventListener("click", e => e.stopPropagation());
-  ta.addEventListener("keydown", e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) save(); if (e.key === "Escape") closeComposer(key); });
+  const onKey = e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) save(); if (e.key === "Escape") closeComposer(key); };
+  for (const inp of [ta, byIn, agIn]) {
+    inp.addEventListener("click", e => e.stopPropagation());
+    inp.addEventListener("keydown", onKey);
+  }
   const whole = t.messages[0].id === m.id;
   const removable = !whole || t.messages.every(x => (t.editable || []).includes(x.id));
   const remove = async () => {
@@ -654,11 +810,15 @@ function editMessage(card, t, m, restoring = false) {
       delete S.compose[key]; touched.add(`compose|${key}`);
     } catch (e) { fail(e); }
   };
-  row.replaceChildren(el("span", { class: "by" }, byline(m.by, m.agent)), ta, el("div", { class: "acts" },
-    el("button", { class: "primary", onclick: e => { e.stopPropagation(); save(); } }, "Save"),
-    el("button", { onclick: e => { e.stopPropagation(); closeComposer(key); } }, "Cancel"),
-    removable ? el("button", { title: "Delete it (until the other side has seen it)",
-      onclick: e => { e.stopPropagation(); remove(); } }, "Delete") : null));
+  applyFold(card);
+  row.replaceChildren(
+    el("div", { class: "editwho" }, byIn, agIn),
+    ta,
+    el("div", { class: "acts" },
+      el("button", { class: "primary", onclick: e => { e.stopPropagation(); save(); } }, "Save"),
+      el("button", { onclick: e => { e.stopPropagation(); closeComposer(key); } }, "Cancel"),
+      removable ? el("button", { class: "danger", title: "Delete it (until the other side has seen it)",
+        onclick: e => { e.stopPropagation(); remove(); } }, "Delete") : null));
   if (!restoring) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
   layoutMargin();
 }
@@ -668,16 +828,18 @@ function editDraft(card, d, restoring = false) {
   const key = `draft:${d.id}`;
   const mine = editing(key, { text: d.body, wording: d.wording }, JSON.stringify([d.body, d.wording]));
   const body = composer(key, "text", "Comment");
-  const wording = d.wording !== null ? composer(key, "wording", "Wording to apply") : null;
+  const applyOk = canApplyDraft(d);
+  const wording = applyOk ? composer(key, "wording", "Wording to apply") : null;
+  const clear = d.wording !== null && !applyOk;
   const keep = async () => {
-    await triage(d.id, "keep", body.value, wording ? wording.value : undefined, mine.rev);
+    await triage(d.id, "keep", body.value, wording ? wording.value : undefined, mine.rev, clear);
     delete S.compose[key]; touched.add(`compose|${key}`);
-   
   };
-  card.append(mine.rev !== S.st.rev ? el("div", { class: "tag" }, "This draft was revised while you were editing. Cancel to see the new version.") : null,
+  applyFold(card);
+  card.append(mine.rev !== S.st.rev ? el("div", { class: "warn" }, "This draft was revised while you were editing. Cancel to see the new version.") : null,
     el("div", { class: "tag" }, "Comment"), body,
     wording ? el("div", { class: "tag" }, "Wording to apply") : null, wording,
-    el("div", { class: "acts" }, el("button", { class: "primary", onclick: keep }, "Keep"),
+    el("div", { class: "acts" }, el("button", { class: "primary", onclick: keep }, clear ? "Keep comment only" : "Keep"),
       el("button", { onclick: () => closeComposer(key) }, "Cancel")));
   if (!restoring) body.focus();
   layoutMargin();
@@ -721,34 +883,116 @@ zoombox.addEventListener("keydown", e => {
 });
 window.addEventListener("resize", () => { if (zoombox.open && zoomFit) setZoom(1, true); });
 
-function keepAllBar(drafts) {
-  const shown = S.st.rev;
-  const edits = drafts.filter(d => d.wording !== null).length;
-  const what = `${drafts.length} draft${drafts.length === 1 ? "" : "s"}` + (edits ? `, applying ${edits} edit${edits === 1 ? "" : "s"}` : "");
-  const go = async ev => {
-    if (!confirm(`Keep all ${what}? Drafts become your comments, and edits become your tracked changes. Any you want back can be undone like any other edit or comment.`)) return;
-    const btn = ev.currentTarget;
-    btn.disabled = true;
-    btn.textContent = "Keeping…";
-    try {
-      const r = await api("/api/draft", { action: "keep_all", rev: shown }, `Keeping ${what}…`);
-      notice(`Kept ${r.kept.length}.` + (r.left.length ? ` ${r.left.length} left for you: their passage changed, so edit or drop them.` : ""), 8000);
-    } catch (e) { btn.disabled = false; btn.textContent = `Keep all ${what}`; fail(e); }
-  };
-  return el("div", { class: "keepall" },
-    el("div", { class: "muted small" }, "Done with the ones you wanted to change or drop?"),
-    el("button", { class: "primary", onclick: go }, `Keep all ${what}`));
+async function approveAllDrafts(drafts, shown, btn, skipStaleWording = false) {
+  const p = draftPlan(drafts);
+  const targets = skipStaleWording ? [...p.ready, ...p.blockedComments] : p.ready;
+  const comments = targets.filter(d => d.body && d.body.trim()).length;
+  const parts = [];
+  if (comments) parts.push(`${comments} comment${comments === 1 ? "" : "s"}`);
+  if (p.apply) parts.push(`${p.apply} text edit${p.apply === 1 ? "" : "s"}`);
+  const summary = parts.length ? parts.join(" and ") : `${targets.length} draft${targets.length === 1 ? "" : "s"}`;
+  const left = drafts.length - targets.length;
+  const note = left ? ` (${left} draft${left === 1 ? "" : "s"} whose passage changed will be left for you.)` : "";
+  const msg = skipStaleWording
+    ? `Keep ${summary} as comments only (skipping stale wording edits)?${note}`
+    : `Approve ${targets.length} ready agent draft${targets.length === 1 ? "" : "s"}? This adds ${summary} as your own.${note}`;
+  if (!confirm(msg)) return;
+  const label = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "Approving…"; }
+  try {
+    const r = await api("/api/draft", { action: "keep_all", rev: shown, ...(skipStaleWording ? { skip_stale_wording: true } : {}) },
+      `Approving ${targets.length} draft${targets.length === 1 ? "" : "s"}…`);
+    if (r.kept.length) {
+      notice(`Approved ${r.kept.length} agent draft${r.kept.length === 1 ? "" : "s"}.`
+        + (r.left.length ? ` ${r.left.length} left for you because the passage changed.` : ""), 8000);
+    } else {
+      notice(`No drafts could be applied automatically: ${r.left.length} left for you because the passage changed. Use Keep comment only, Edit, or Drop on each card.`, 10000);
+    }
+  } catch (e) { fail(e); } finally {
+    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = label; }
+  }
 }
 
-async function triage(id, action, body, wording, rev) {
-  try { await api("/api/draft", { draft: id, action, body, wording, rev }); } catch (e) { fail(e); throw e; }
+async function dropAllDrafts(drafts, shown, btn) {
+  if (!confirm(`Drop all ${drafts.length} pending agent draft${drafts.length === 1 ? "" : "s"}? Your live edits and comments are untouched.`)) return;
+  const label = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "Dropping…"; }
+  try {
+    const r = await api("/api/draft", { action: "drop_all", rev: shown }, "Dropping drafts…");
+    notice(`Dropped ${r.dropped.length} agent draft${r.dropped.length === 1 ? "" : "s"}.`, 6000);
+  } catch (e) { fail(e); } finally {
+    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = label; }
+  }
+}
+
+async function decideAll(decision, count, shown, btn) {
+  const revMode = S.st.mode === "reviewer";
+  const prompt = revMode
+    ? (decision === "accept"
+      ? `Accept all ${count} tracked edit${count === 1 ? "" : "s"}? This keeps every edit and clears their redline here (they stay on the branch for return, and can be undone anytime).`
+      : `Reject all ${count} pending tracked edit${count === 1 ? "" : "s"} and restore the original text? You can undo immediately afterwards.`)
+    : (decision === "accept"
+      ? `Accept all ${count} pending change${count === 1 ? "" : "s"}? You can undo any decision afterwards from Items (Show done).`
+      : `Reject all ${count} pending change${count === 1 ? "" : "s"} and restore the original text? Any change whose surroundings were edited will be skipped safely.`);
+  if (!confirm(prompt)) return;
+  closePop();
+  const label = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = decision === "accept" ? "Accepting…" : "Rejecting…"; }
+  try {
+    const r = await api("/api/decide", { all: true, decision, rev: shown },
+      `${decision === "accept" ? "Accepting" : "Rejecting"} ${count} change${count === 1 ? "" : "s"}…`);
+    const verb = decision === "accept" ? "Accepted" : "Rejected";
+    const undoAction = revMode && r.done.length
+      ? (decision === "accept" ? { label: "Undo", run: () => undo("all") }
+        : r.undo_id ? { label: "Undo", run: () => undo(r.undo_id) } : null)
+      : null;
+    notice(r.done.length
+      ? `${verb} ${r.done.length} ${revMode ? "edit" : "change"}${r.done.length === 1 ? "" : "s"}.`
+        + (r.skipped.length ? ` ${r.skipped.length} skipped because nearby text changed.` : "")
+      : `No changes were ${verb.toLowerCase()}: ${r.skipped.length} skipped because nearby text changed.`, 10000, undoAction);
+  } catch (e) { fail(e); } finally {
+    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = label; }
+  }
+}
+
+function keepAllBar(drafts) {
+  const shown = S.st.rev;
+  const p = draftPlan(drafts);
+  const comments = p.ready.filter(d => d.body && d.body.trim()).length;
+  const bits = [];
+  if (comments) bits.push(`adds ${comments} comment${comments === 1 ? "" : "s"}`);
+  if (p.apply) bits.push(`applies ${p.apply} text edit${p.apply === 1 ? "" : "s"}`);
+  if (p.blocked.length) bits.push(`${p.blocked.length} edit${p.blocked.length === 1 ? "" : "s"} blocked because the passage changed`);
+  return el("div", { class: "keepall" },
+    el("div", { class: "bulktitle" }, `Pending agent draft${drafts.length === 1 ? "" : "s"} (${drafts.length})`),
+    el("div", { class: "muted small" },
+      `These are the lavender agent proposals in the margin (${bits.join(", ") || "ready to review"}). Your live red/green edits and yellow comments above are already active.`),
+    el("div", { class: "bulkacts" }, ...draftBulkButtons(drafts, shown)));
+}
+
+function changesBulkBar(list, mode) {
+  const shown = S.st.rev, n = list.length, revMode = mode === "reviewer";
+  return el("div", { class: "keepall authorbulk" },
+    el("div", { class: "bulktitle" }, `${n} pending tracked ${revMode ? "edit" : "change"}${n === 1 ? "" : "s"}`),
+    el("div", { class: "muted small" }, revMode
+      ? "Accepting keeps the edits and clears their redline here (they remain on the branch for return); rejecting restores the original text. Undo any decision from the toast or Items (Show done)."
+      : "Accepting keeps the reviewer's wording; rejecting restores your original text where safe. Any decision can be undone from Items (Show done)."),
+    el("div", { class: "bulkacts" },
+      el("button", { class: "primary", onclick: ev => decideAll("accept", n, shown, ev.currentTarget) }, `Accept all ${n}`),
+      el("button", { class: "danger", onclick: ev => decideAll("reject", n, shown, ev.currentTarget) }, `Reject all ${n}`)));
+}
+
+async function triage(id, action, body, wording, rev, clear_wording = false) {
+  try {
+    await api("/api/draft", { draft: id, action, body, wording, rev, ...(clear_wording ? { clear_wording: true } : {}) });
+  } catch (e) { fail(e); throw e; }
 }
 
 function setActive(id, scroll = true) {
   S.active = id;
   $$(".card", margin).forEach(c => { c.classList.toggle("active", c.dataset.t === id); applyFold(c); });
   layoutMargin();
-  $$("mark.scrv-hl", doc).forEach(m => m.classList.toggle("active", m.dataset.t === id));
+  $$(".scrv-hl", doc).forEach(m => m.classList.toggle("active", m.dataset.t === id));
   const it = [...S.st.threads, ...S.st.drafts, ...S.st.asks].find(x => x.id === id);
   const card = $(`.card[data-t="${CSS.escape(id)}"]`, margin);
   if (scroll && it && it._mark) it._mark.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -759,33 +1003,55 @@ function setActive(id, scroll = true) {
 
 // ------------------------------------------------------------------ changes
 
-async function decide(id, decision, because) {
+async function decide(id, decision, because, advance = false) {
   closePop();
+  const revMode = S.st.mode === "reviewer";
+  if (advance) S.advanceNext = true;
   try {
-    await api("/api/decide", { change: id, decision, rev: S.st.rev, ...(because ? { because } : {}) });
-    notice(`${id} ${decision === "accept" ? "accepted" : "rejected"}.`, 8000, { label: "Undo", run: () => undo(id) });
-  } catch (e) { fail(e); }
+    const r = await api("/api/decide", { change: id, decision, rev: S.st.rev, ...(because ? { because } : {}) });
+    const undoKey = r.undo_id || (r.live ? r.key : id);
+    const msg = revMode
+      ? (decision === "accept" ? `${id} accepted (markup hidden; still kept for return).` : `${id} rejected (original text restored).`)
+      : `${id} ${decision === "accept" ? "accepted" : "rejected"}.`;
+    notice(msg, 8000, { label: "Undo", run: () => undo(undoKey) });
+  } catch (e) { S.advanceNext = false; fail(e); }
 }
 
 async function undo(id) {
-  try { await api("/api/undo", { change: id, rev: S.st.rev }); notice(`${id} is undecided again.`, 5000); } catch (e) { fail(e); }
+  try {
+    await api("/api/undo", { change: id, rev: S.st.rev });
+    notice(id === "all" ? "Un-accepted all hidden edits." : "Decision undone — back to pending.", 5000);
+  } catch (e) { fail(e); }
 }
 
 function openDecision(target) {
   const ids = target.dataset.c.split(" ");
   const cs = ids.map(id => S.st.changes.find(c => c.id === id)).filter(c => c && c.state === "pending");
   if (!cs.length) return;
-  const deciding = S.st.mode === "author";
+  const deciding = canDecide(), revMode = S.st.mode === "reviewer";
   pop.replaceChildren(...cs.map(c => {
-    const reason = deciding ? reasonInput() : null;
+    const reason = S.st.mode === "author" ? reasonInput() : null;
+    const nextChk = el("input", { type: "checkbox" });
+    nextChk.checked = autoNext;
+    nextChk.addEventListener("change", () => {
+      autoNext = nextChk.checked;
+      try { localStorage.setItem("scrivmark-autonext", autoNext ? "on" : "off"); } catch { /* ignore */ }
+    });
+    const why = () => (reason && reason.value.trim()) || undefined;
     return el("div", {},
       c.type === "move" ? el("div", { class: "muted small" },
         `Moved from line ${c.from_line} to line ${c.line}${sameText(c) ? "" : ", and edited"}. Rejecting puts it back where it was.`) : null,
       sameText(c) ? el("div", { class: "diff" }, short(c.reviewer, 160))
         : el("div", { class: "diff" }, el("del", {}, c.base || "∅"), " → ", el("ins", {}, c.reviewer || "∅")),
       ...contestLines(c),
-      deciding ? reason : el("div", { class: "muted small" }, "Contested: the authors decide this again."),
-      deciding ? el("div", { class: "acts" }, ...decisionButtons(c, reason)) : null);
+      reason,
+      deciding ? null : el("div", { class: "muted small" }, "Contested: the authors decide this again."),
+      deciding ? el("div", { class: "acts" },
+        el("label", { class: "pop-next", title: "Jump to the next pending change after deciding" }, nextChk, "Move to next"),
+        el("button", { class: "primary", title: revMode ? "Keep this edit and hide its redline" : "Accept this change",
+          onclick: () => decide(c.id, "accept", why(), nextChk.checked) }, "Accept"),
+        el("button", { class: "danger", title: "Reject this edit and restore the original text",
+          onclick: () => decide(c.id, "reject", why(), nextChk.checked) }, "Reject")) : null);
   }));
   S.popReturn = target;
   place(pop, target.getBoundingClientRect());
@@ -802,8 +1068,9 @@ function closePop() {
 }
 
 doc.addEventListener("click", e => {
+  if (getSelection() && !getSelection().isCollapsed) return;
   const ch = e.target.closest("[data-c]");
-  if (!ch || (S.st.mode !== "author" && S.st.mode !== "signoff")) return;
+  if (!ch || (S.st.mode !== "reviewer" && S.st.mode !== "author" && S.st.mode !== "signoff")) return;
   e.stopPropagation();
   openDecision(ch);
 });
@@ -979,8 +1246,8 @@ async function startEdit(block) {
 function queue() {
   const st = S.st, open = st.threads.filter(t => t.status === "open");
   const outside = [...$$(".row[data-q]", $("#files")), ...$$(".card.orphan.open, .card.draft, .card.ask", margin)];
-  const marks = open.map(t => $(`mark.scrv-hl[data-t="${t.id}"]`, doc) || t._mark).filter(Boolean);
-  const changes = st.mode === "author" || st.mode === "signoff"
+  const marks = open.map(t => $(`.scrv-hl[data-t="${t.id}"]`, doc) || t._mark).filter(Boolean);
+  const changes = st.mode === "reviewer" || st.mode === "author" || st.mode === "signoff"
     ? $$("[data-c][tabindex]", doc)
     : $$(".scrv-del, .scrv-ins, .scrv-old, .scrv-ins-block", doc);
   // a replacement is drawn as a deleted and an inserted span: one stop, at the first
@@ -1052,7 +1319,11 @@ function items() {
       const node = $(`[data-c~="${c.id}"]`, doc) || (c.line && findBlock(c.file, c.line)) || $(`.row[data-q="${c.id}"]`);
       const decided = c.state === "accepted" || c.state === "rejected";
       out.push({ kind: "change", id: c.id, done: c.state !== "pending" && !(st.mode === "signoff" && decided), at: c.line ? `${c.file}:${c.line}` : c.file,
-        new: !!c.new, change: c, because: decided || c.because ? decisionLine(c) : null,
+        new: !!c.new, change: c, because: (decided && !c.live) || c.because ? decisionLine(c) : (c.live && c.state === "accepted" ? "accepted (redline hidden)" : c.live && c.state === "rejected" ? "rejected (original text restored)" : null),
+        decidable: canDecide() && c.state === "pending",
+        rejectable: canDecide() && c.state === "accepted",
+        undoable: canDecide() && decided,
+        undoKey: c.undo_id || (c.live ? c.key : c.id),
         contest: st.mode === "signoff" && decided ? true : null, shown: st.rev,
         label: c.type === "file" ? `${c.file}: ${c.reviewer}` : c.type === "move" ? `moved: ${short(c.reviewer, 70)}`
           : `${short(c.base, 40) || "(nothing)"} → ${short(c.reviewer, 40) || "(removed)"}`,
@@ -1086,6 +1357,20 @@ function items() {
 
 function drawQueue() {
   if (!Q.open || !S.st) return;
+  const st = S.st, bulk = $("#qbulk");
+  bulk.replaceChildren();
+  const p = pending().length, acc = acceptedLive().length;
+  const bulkBtns = [];
+  if (canDecide() && p) {
+    bulkBtns.push(
+      el("button", { class: "primary", onclick: ev => decideAll("accept", p, st.rev, ev.currentTarget) }, `Accept all ${p}`),
+      el("button", { class: "danger", onclick: ev => decideAll("reject", p, st.rev, ev.currentTarget) }, `Reject all ${p}`),
+    );
+  }
+  if (acc) bulkBtns.push(el("button", { onclick: () => undo("all") }, `Undo accepted (${acc})`));
+  if (st.mode === "reviewer" && st.drafts.length) bulkBtns.push(...draftBulkButtons(st.drafts, st.rev));
+  if (bulkBtns.length) { bulk.append(...bulkBtns); bulk.hidden = false; }
+  else bulk.hidden = true;
   const all = items(), shown = all.filter(it => Q.done || !it.done);
   const match = (it, k) => k === "all" || (k === "new" ? it.new : it.kind === k);
   const count = k => shown.filter(it => match(it, k)).length;
@@ -1108,8 +1393,19 @@ function drawQueue() {
         el("span", { class: "qlabel" }, it.new ? newTag() : null, it.label || it.quote),
         it.quote && it.label !== it.quote ? el("span", { class: "qquote" }, `“${it.quote}”`) : null,
         el("span", { class: "qmeta" }, `${it.state} · ${it.at}`)),
-      it.because || (it.change && it.change.contested && it.change.contested.length)
-        ? el("div", { class: "qextra" }, it.because ? el("div", { class: "muted small" }, it.because) : null, ...contestLines(it.change)) : null,
+      it.because || (it.change && it.change.contested && it.change.contested.length) || it.decidable || it.undoable
+        ? el("div", { class: "qextra" },
+            it.because ? el("div", { class: "muted small" }, it.because) : null,
+            ...contestLines(it.change || {}),
+            it.decidable ? el("div", { class: "acts" },
+              el("button", { class: "primary small", onclick: () => decide(it.id, "accept") }, "Accept"),
+              el("button", { class: "danger small", onclick: () => decide(it.id, "reject") }, "Reject")) : null,
+            it.undoable ? el("div", { class: "acts" },
+              el("button", { class: "small", title: "Revert this decision back to pending",
+                onclick: () => undo(it.undoKey) }, it.change && it.change.state === "accepted" ? "Un-accept" : "Undo reject"),
+              it.rejectable ? el("button", { class: "danger small", title: "Reject this edit and restore original text",
+                onclick: () => decide(it.id, "reject") }, "Reject") : null) : null)
+        : null,
       it.contest ? contestRow(it) : null));
   }
   $("#qlist").replaceChildren(...(rows.length ? rows : [el("li", { class: "muted small" }, "Nothing here.")]));
@@ -1172,8 +1468,6 @@ $("#qdone").onchange = e => {
 
 const link = new BroadcastChannel("scrivmark-follow");
 let followTimer = null;
-
-$("#readtab").addEventListener("click", () => window.open("/read", "scrivmark-read"));
 
 function tell(kind, block) {
   const [line] = block.dataset.lines.split("-").map(Number);

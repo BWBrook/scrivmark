@@ -38,25 +38,38 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
 
 def _highlight_spec(block: str, s: int, e: int, tex: bool | dict[str, str]) -> dict | None:
     """Where the page should mark source range [s, e) of `block`: the plain
-    text the reader sees, which occurrence of it within the block, and how many
-    occurrences there are, all counted in the same plain form the page matches
-    against. None when the range has no plain text, so the page marks the block."""
+    text the reader sees (with placeholders for generated tokens like citations
+    and maths), which occurrence of it within the block, and how many
+    occurrences there are. None when the range has no visible text, so the page
+    marks the block."""
     plain, spans = _plain(block, tex)
     idx = [i for i, (a, z) in enumerate(spans) if a >= s and z <= e]
     if not idx:
         return None
     lo, hi = idx[0], idx[-1] + 1
-    i = lo
-    while i < hi and plain[i] == PLACEHOLDER:
-        i += 1
-    j = i
-    while j < hi and plain[j] != PLACEHOLDER:
-        j += 1
-    needle = plain[i:j]
-    if not needle.strip():
+    while lo < hi and plain[lo].isspace():
+        lo += 1
+    while hi > lo and plain[hi - 1].isspace():
+        hi -= 1
+    needle = plain[lo:hi]
+    if not needle:
         return None
     starts = [m for m in range(len(plain)) if plain.startswith(needle, m)]
-    return {"text": needle, "nth": starts.index(i), "count": len(starts)}
+    spec: dict = {"text": needle, "nth": starts.index(lo), "count": len(starts)}
+    if PLACEHOLDER in needle:
+        i = lo
+        while i < hi and (plain[i] == PLACEHOLDER or plain[i].isspace()):
+            i += 1
+        j = i
+        while j < hi and plain[j] != PLACEHOLDER:
+            j += 1
+        while j > i and plain[j - 1].isspace():
+            j -= 1
+        fb = plain[i:j]
+        if fb:
+            fb_starts = [m for m in range(len(plain)) if plain.startswith(fb, m)]
+            spec["fallback"] = {"text": fb, "nth": fb_starts.index(i), "count": len(fb_starts)}
+    return spec
 
 
 class Viewer:
@@ -130,15 +143,28 @@ class Viewer:
         rv = self.current()
         branch = gitutil.current_branch(self.root)
         key_paths = [config.CONFIG, *ms.files, *ms.bibliography, *([ms.csl] if ms.csl else []),
-                     *([rv.record_rel, rv.drafts_rel, str(review._asks_path(rv).relative_to(self.root))] if rv else [])]
+                     *([rv.record_rel, rv.drafts_rel, rv.accepted_rel, rv.reverted_rel,
+                        str(review._asks_path(rv).relative_to(self.root))] if rv else [])]
         key = f"{branch}:{review.me(self.root)}:{rev}:{revision(self.root, key_paths)}"
         if self.cache and self.cache[0] == key:
             return self.cache[1]
         mode = self.mode(rv)
-        base, pending = None, None
+        base, pending, live = None, None, []
         if rv and rv.status in ("open", "returned", "responded"):
             base = rv.rec["round"]["base"]
-        if rv and rv.status in ("returned", "responded"):
+        if rv and rv.status == "open":
+            live = review.live_changes(rv)
+            pending = {}
+            for c in live:
+                if c["state"] != "pending":
+                    continue
+                here = pending.setdefault(c["file"], [])
+                if c["type"] == "move":
+                    here += [(c["id"], *c["r_range"], "to", c["to"]["base"]),
+                             (c["id"], *c["from"]["r_range"], "from", c["base"])]
+                else:
+                    here.append((c["id"], *c["r_range"], c["type"], c["base"]))
+        elif rv and rv.status in ("returned", "responded"):
             pending = {}
             for c in rv.rec["changes"]:
                 if c["type"] == "file" or c["decision"]:
@@ -177,6 +203,7 @@ class Viewer:
                                for t in review.threads(rv)]
             if rv.status == "open":
                 data["drafts"] = [self._place(rv, d) for d in review.drafts(rv)]
+                data["changes"] = live
             if rv.status in ("open", "returned", "responded"):
                 data["asks"] = [self._place(rv, a) for a in review.asks(rv)]
             if rv.status in ("returned", "responded", "closed"):
@@ -242,7 +269,7 @@ class Viewer:
             if ".git" in p.parts:
                 return p.name in ("HEAD",) or "refs" in p.parts
             if ".scrivmark" in p.parts:
-                return p.name in ("drafts.json", "asks.json", "as.json")
+                return p.name in ("drafts.json", "asks.json", "as.json", "accepted_edits.json", "reverted_edits.json")
             return not p.name.startswith(".")
 
         async for _ in awatch(self.root, watch_filter=relevant, debounce=250, recursive=True):
@@ -422,7 +449,12 @@ def build_app(viewer: Viewer) -> Starlette:
         rv = viewer.need()
         if b.get("delete"):
             return JSONResponse(review.delete_message(rv, b["thread"], b["message"], review.who(rv), b.get("rev")))
-        return JSONResponse(review.edit_message(rv, b["thread"], b["message"], b["body"], review.who(rv), b.get("rev")))
+        kw = {}
+        if "by" in b:
+            kw["new_by"] = b["by"]
+        if "agent" in b:
+            kw["new_agent"] = b["agent"]
+        return JSONResponse(review.edit_message(rv, b["thread"], b["message"], b["body"], review.who(rv), b.get("rev"), **kw))
 
     def thread_status(request: Request, b: dict):
         rv = viewer.need()
@@ -434,6 +466,12 @@ def build_app(viewer: Viewer) -> Starlette:
     def decide(request: Request, b: dict):
         rv = viewer.need()
         decision = {"accept": "accepted", "reject": "rejected"}[b["decision"]]
+        if rv.status == "open":
+            if b.get("all"):
+                return JSONResponse(review.decide_all_live(rv, decision, review.who(rv), b.get("rev")))
+            return JSONResponse(review.decide_live(rv, b["change"], decision, review.who(rv), b.get("rev")))
+        if b.get("all"):
+            return JSONResponse(review.decide_all(rv, decision, review.who(rv), b.get("rev"), b.get("because")))
         return JSONResponse(review.decide(rv, b["change"], decision, review.who(rv), b.get("rev"), b.get("because")))
 
     def contest(request: Request, b: dict):
@@ -442,14 +480,18 @@ def build_app(viewer: Viewer) -> Starlette:
 
     def undo(request: Request, b: dict):
         rv = viewer.need()
+        if rv.status == "open":
+            return JSONResponse(review.undo_live(rv, b["change"], b.get("rev")))
         return JSONResponse(review.undo(rv, b["change"], b.get("rev")))
 
     def triage(request: Request, b: dict):
         rv = viewer.need()
         if b.get("action") == "keep_all":
-            return JSONResponse(review.keep_all(rv, review.who(rv), b.get("rev")))
+            return JSONResponse(review.keep_all(rv, review.who(rv), b.get("rev"), bool(b.get("skip_stale_wording"))))
+        if b.get("action") == "drop_all":
+            return JSONResponse(review.drop_all(rv, b.get("rev")))
         t = review.triage(rv, b["draft"], b["action"] == "keep", review.who(rv), b.get("body"),
-                          b.get("wording"), b.get("rev"))
+                          b.get("wording"), b.get("rev"), bool(b.get("clear_wording")))
         return JSONResponse(t or {})
 
     def source_get(request: Request, b: dict):

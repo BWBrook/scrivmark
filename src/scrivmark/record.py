@@ -110,6 +110,7 @@ SCHEMA = {
                             "properties": {
                                 "id": {"type": "string"},
                                 "by": {"type": "string"},
+                                "owner": {"type": "string"},
                                 "at": {"type": "string"},
                                 "body": {"type": "string"},
                                 "imported_at": {"type": "string"},

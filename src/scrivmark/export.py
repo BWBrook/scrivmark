@@ -106,8 +106,6 @@ def _thread_blocks(rv: Review, live: bool) -> list[tuple[tuple, list[str]]]:
         lines += _quote(_short(passage, QUOTE)) if passage else ["> (a point in the text)"]
         for m in t["messages"]:
             meta = f"**{_who(m)}**, {_day(m['at'])}"
-            if m.get("edited_at"):
-                meta += " (edited)"
             if m.get("drafted_by"):
                 meta += f" (drafted by {esc(m['drafted_by'])})"
             lines += ["", meta, ""] + _quote(m["body"])

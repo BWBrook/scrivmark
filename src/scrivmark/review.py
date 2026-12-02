@@ -49,8 +49,9 @@ class Review:
 
     def guarded(self) -> list[str]:
         """Everything a human or agent sees before acting: the manuscript, the
-        record, drafts and asks. A revision of these is what `--expect` checks."""
-        return self.watched() + [self.drafts_rel, self.asks_rel]
+        record, drafts, asks, and local open-round edit state. A revision of
+        these is what `--expect` checks."""
+        return self.watched() + [self.drafts_rel, self.asks_rel, self.accepted_rel]
 
     def rev(self) -> str:
         return revision(self.root, self.guarded())
@@ -62,6 +63,14 @@ class Review:
     @property
     def asks_rel(self) -> str:
         return str((local_dir(self.root, self.id) / "asks.json").relative_to(self.root))
+
+    @property
+    def accepted_rel(self) -> str:
+        return str((local_dir(self.root, self.id) / "accepted_edits.json").relative_to(self.root))
+
+    @property
+    def reverted_rel(self) -> str:
+        return str((local_dir(self.root, self.id) / "reverted_edits.json").relative_to(self.root))
 
     def text(self, rel: str) -> str | None:
         p = self.root / rel
@@ -405,7 +414,7 @@ def decide(rv: Review, cid: str, decision: str, who: str, expect: str | None = N
            because: str | None = None, agent: str | None = None) -> dict:
     with _locked(rv, expect, RETURNED) as writes:
         c = _find_change(rv, cid)
-        if c["decision"]:
+        if c["decision"] and not (c["decision"] == "accepted" and decision == "rejected"):
             raise ScrivError(f"{cid} is already {c['decision']}")
         state = change_status(rv, c)
         if state == "superseded":
@@ -427,6 +436,45 @@ def decide(rv: Review, cid: str, decision: str, who: str, expect: str | None = N
     if decision == "rejected" and c["type"] == "file" and c["status"] in ("D", "R"):
         gitutil.git(rv.root, "add", "--", c["old_file"] or c["file"])
     return c
+
+
+def decide_all(rv: Review, decision: str, who: str, expect: str | None = None,
+               because: str | None = None, agent: str | None = None) -> dict:
+    """Accept or reject every pending change. Accepting runs in one transaction;
+    rejecting applies each change in turn and leaves any whose text shifted."""
+    if decision == "accepted":
+        with _locked(rv, expect, RETURNED) as writes:
+            done = []
+            at = record.now()
+            why = because.strip() if because and because.strip() else None
+            for c in rv.rec["changes"]:
+                if change_status(rv, c) != "pending":
+                    continue
+                c.update({"decision": "accepted", "by": who, "at": at})
+                c.pop("because", None)
+                c.pop("agent", None)
+                if why:
+                    c["because"] = why
+                c.update(_agent(agent))
+                done.append(c["id"])
+            if done:
+                writes[rv.record_rel] = record.dumps(rv.rec)
+        return {"done": done, "skipped": []}
+    if decision != "rejected":
+        raise ScrivError(f"Unknown decision {decision!r}")
+    pending_ids = [c["id"] for c in changes(rv) if c["state"] == "pending"]
+    if not pending_ids:
+        with _locked(rv, expect, RETURNED):
+            return {"done": [], "skipped": []}
+    done, skipped, cur_expect = [], [], expect
+    for cid in pending_ids:
+        try:
+            decide(rv, cid, "rejected", who, cur_expect, because, agent)
+            done.append(cid)
+            cur_expect = rv.after
+        except Conflict as e:
+            skipped.append({"id": cid, "reason": str(e)})
+    return {"done": done, "skipped": skipped}
 
 
 def _reject_writes(rv: Review, c: dict) -> dict:
@@ -489,6 +537,208 @@ def undecide(c: dict) -> None:
     c.update({"decision": None, "by": None, "at": None})
     c.pop("because", None)
     c.pop("agent", None)
+
+
+# ---------------------------------------------------------------- live (open) edits
+
+
+def _live_key(rel: str, u, occ: int) -> str:
+    raw = f"{rel}\0{u.type}\0{u.old_text}\0{u.new_text}\0{occ}".encode()
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def live_changes(rv: Review) -> list[dict]:
+    """Live tracked edits while a round is `open`, compared against `round.base`.
+    Edits accepted locally in the viewer stay in the working files (and still go
+    into the catalogue at `return`), while their redline is hidden during review."""
+    if rv.status != "open":
+        return []
+    base_ref = rv.rec["round"]["base"]
+    acc = {x["key"]: x for x in read_json(rv.root / rv.accepted_rel, []) if isinstance(x, dict) and x.get("key")}
+    out: list[dict] = []
+    idx = 0
+    for rel in rv.ms.files:
+        cur = rv.text(rel)
+        if cur is None:
+            continue
+        old = gitutil.show(rv.root, base_ref, rel) or ""
+        if old == cur:
+            continue
+        seen: dict[tuple[str, str, str], int] = {}
+        for u in diff_units(old, cur, latex.is_tex(rel)):
+            idx += 1
+            sig = (u.type, u.old_text, u.new_text)
+            occ = seen.get(sig, 0)
+            seen[sig] = occ + 1
+            key = _live_key(rel, u, occ)
+            hit = acc.get(key)
+            entry = {
+                "id": f"e{idx}", "key": key, "live": True, "type": u.type, "file": rel, "old_file": None,
+                "base": u.old_text, "reviewer": u.new_text, "r_range": list(u.new), "b_range": list(u.old),
+                "line": cur.count("\n", 0, u.new[0]) + 1,
+                "context": _context(cur, u.new[0], u.new[1], None, span=70)["before"],
+                "decision": "accepted" if hit else None,
+                "state": "accepted" if hit else "pending",
+                "by": hit.get("by") if hit else None,
+                "at": hit.get("at") if hit else None,
+            }
+            if u.type == "move":
+                entry["from"] = {"r_range": list(u.left.new), "reviewer": u.left.new_text}
+                entry["to"] = {"b_range": list(u.arrived.old), "base": u.arrived.old_text}
+                entry["from_line"] = cur.count("\n", 0, u.left.new[0]) + 1
+            out.append(entry)
+    for entry in reversed(read_json(rv.root / rv.reverted_rel, [])):
+        if not isinstance(entry, dict) or not entry.get("files"):
+            continue
+        valid = True
+        for rel, info in entry["files"].items():
+            cur = rv.text(rel)
+            if cur is None or hashlib.sha256(cur.encode()).hexdigest() != info.get("after_hash"):
+                valid = False
+                break
+        if not valid:
+            continue
+        meta = entry.get("meta")
+        if meta:
+            out.append({
+                "id": entry["id"], "key": entry["id"], "undo_id": entry["id"], "live": True,
+                "type": meta.get("type", "text"), "file": meta["file"], "old_file": None,
+                "base": meta.get("base", ""), "reviewer": meta.get("reviewer", ""),
+                "r_range": None, "line": meta.get("line"),
+                "decision": "rejected", "state": "rejected",
+                "by": meta.get("by"), "at": entry.get("at"),
+            })
+    return out
+
+
+def _revert_live_file(cur: str, items: list[dict]) -> str:
+    """Restore the base text of each live change in `items` for one file."""
+    sites = sorted(
+        ((rng, at, k, base) for k, c in enumerate(items) for _, rng, at, base, _ in _sites(c)),
+        key=lambda s: s[:3],
+    )
+    parts, pos = [], 0
+    for (s, e), _, _, base in sites:
+        if s < pos:
+            raise Conflict("Overlapping live edits could not be reverted together; revert one at a time.")
+        parts.append(cur[pos:s])
+        parts.append(base)
+        pos = e
+    parts.append(cur[pos:])
+    return "".join(parts)
+
+
+def _record_revert(rv: Review, writes: dict, files: dict[str, tuple[str, str]],
+                   meta: dict | None = None) -> str:
+    """Save a fail-closed undo snapshot for reverted live edit(s) in open mode."""
+    uid = record.new_id("u")
+    stack = read_json(rv.root / rv.reverted_rel, [])
+    stack.append({
+        "id": uid, "at": record.now(),
+        **({"meta": meta} if meta else {}),
+        "files": {
+            rel: {"after_hash": hashlib.sha256(after.encode()).hexdigest(), "prev_text": before}
+            for rel, (before, after) in files.items()
+        },
+    })
+    writes[rv.reverted_rel] = json.dumps(stack[-20:], indent=2, ensure_ascii=False)
+    return uid
+
+
+def decide_live(rv: Review, eid: str, decision: str, who: str, expect: str | None = None) -> dict:
+    """Accept (hide markup locally) or reject (revert to base) one live edit while `open`."""
+    if decision not in ("accepted", "rejected"):
+        raise ScrivError(f"Unknown decision {decision!r}")
+    with _locked(rv, expect, OPEN) as writes:
+        cs = live_changes(rv)
+        c = next((x for x in cs if x["id"] == eid or x["key"] == eid), None)
+        if c is None:
+            raise ScrivError(f"No live edit {eid} in round {rv.id}")
+        acc = read_json(rv.root / rv.accepted_rel, [])
+        if decision == "accepted":
+            if not any(x.get("key") == c["key"] for x in acc):
+                acc.append({"key": c["key"], "file": c["file"], "base": c["base"], "reviewer": c["reviewer"],
+                            "by": who, "at": record.now()})
+                writes[rv.accepted_rel] = json.dumps(acc, indent=2, ensure_ascii=False)
+            return {**c, "decision": "accepted", "state": "accepted", "by": who}
+        cur = rv.text(c["file"])
+        if cur is None:
+            raise Conflict(f"{c['file']} does not exist.")
+        new_text = _revert_live_file(cur, [c])
+        writes[c["file"]] = new_text
+        cleaned = [x for x in acc if x.get("key") != c["key"]]
+        if len(cleaned) != len(acc):
+            writes[rv.accepted_rel] = json.dumps(cleaned, indent=2, ensure_ascii=False)
+        uid = _record_revert(rv, writes, {c["file"]: (cur, new_text)},
+                             {"type": c["type"], "file": c["file"], "line": c.get("line"),
+                              "base": c["base"], "reviewer": c["reviewer"], "by": who})
+        return {**c, "decision": "rejected", "state": "rejected", "by": who, "undo_id": uid}
+
+
+def decide_all_live(rv: Review, decision: str, who: str, expect: str | None = None) -> dict:
+    """Accept (hide markup locally) or reject (revert to base) all pending live edits while `open`."""
+    if decision not in ("accepted", "rejected"):
+        raise ScrivError(f"Unknown decision {decision!r}")
+    with _locked(rv, expect, OPEN) as writes:
+        pending = [c for c in live_changes(rv) if c["state"] == "pending"]
+        if not pending:
+            return {"done": [], "skipped": []}
+        if decision == "accepted":
+            acc = read_json(rv.root / rv.accepted_rel, [])
+            have = {x.get("key") for x in acc}
+            at = record.now()
+            for c in pending:
+                if c["key"] not in have:
+                    acc.append({"key": c["key"], "file": c["file"], "base": c["base"], "reviewer": c["reviewer"],
+                                "by": who, "at": at})
+                    have.add(c["key"])
+            writes[rv.accepted_rel] = json.dumps(acc, indent=2, ensure_ascii=False)
+            return {"done": [c["id"] for c in pending], "skipped": []}
+        by_file: dict[str, list[dict]] = {}
+        for c in pending:
+            by_file.setdefault(c["file"], []).append(c)
+        snapshots: dict[str, tuple[str, str]] = {}
+        for rel, items in by_file.items():
+            cur = rv.text(rel)
+            if cur is None:
+                continue
+            new_text = _revert_live_file(cur, items)
+            writes[rel] = new_text
+            snapshots[rel] = (cur, new_text)
+        uid = _record_revert(rv, writes, snapshots,
+                             {"type": "block", "file": next(iter(snapshots)), "line": None,
+                              "base": f"{len(pending)} edit(s)", "reviewer": "rejected in bulk", "by": who}) if snapshots else None
+        return {"done": [c["id"] for c in pending], "skipped": [], **({"undo_id": uid} if uid else {})}
+
+
+def undo_live(rv: Review, target_id: str, expect: str | None = None) -> dict:
+    """Undo a locally accepted live edit (show redline again) or restore a reverted live edit."""
+    with _locked(rv, expect, OPEN) as writes:
+        if target_id == "all":
+            writes[rv.accepted_rel] = "[]"
+            return {"undone": "all"}
+        if target_id.startswith("u-"):
+            stack = read_json(rv.root / rv.reverted_rel, [])
+            hit = next((x for x in stack if x.get("id") == target_id), None)
+            if hit is None:
+                raise ScrivError("That revert can no longer be undone.")
+            for rel, info in hit["files"].items():
+                cur = rv.text(rel)
+                if cur is None or hashlib.sha256(cur.encode()).hexdigest() != info["after_hash"]:
+                    raise Conflict(f"{rel} changed since that revert, so it cannot be undone automatically.")
+            for rel, info in hit["files"].items():
+                writes[rel] = info["prev_text"]
+            writes[rv.reverted_rel] = json.dumps([x for x in stack if x.get("id") != target_id], indent=2, ensure_ascii=False)
+            return {"undone": target_id}
+        cs = live_changes(rv)
+        hit_c = next((x for x in cs if x["id"] == target_id or x["key"] == target_id), None)
+        key = hit_c["key"] if hit_c else target_id
+        acc = read_json(rv.root / rv.accepted_rel, [])
+        kept = [x for x in acc if x.get("key") != key]
+        if len(kept) == len(acc):
+            raise ScrivError(f"No accepted edit {target_id} to undo.")
+        writes[rv.accepted_rel] = json.dumps(kept, indent=2, ensure_ascii=False)
+        return {"undone": hit_c["id"] if hit_c else target_id}
 
 
 def contest(rv: Review, cid: str, who: str, because: str, expect: str | None = None,
@@ -845,7 +1095,8 @@ def can_edit(rv: Review, m: dict, who: str) -> bool:
     replies until they respond or close, and so on, turn by turn."""
     rnd = rv.rec["round"]
     role = acting(rv.rec)
-    if role is None or m.get("by") != who:
+    owner = m.get("owner") or m.get("by")
+    if role is None or owner != who:
         return False
     if who != (rnd["reviewer"]["initials"] if role == "reviewer" else (rnd["author"] or {}).get("initials")):
         return False
@@ -853,11 +1104,18 @@ def can_edit(rv: Review, m: dict, who: str) -> bool:
     return not hs or _ts(m["at"]) > _ts(hs[-1]["at"])
 
 
-def edit_message(rv: Review, tid: str, mid: str, body: str, who: str, expect: str | None = None) -> dict:
-    """Change the text of one of your own messages before the other side has
-    seen it. If an agent drafted it, the drafted text stays in its history."""
+_KEEP = object()
+
+
+def edit_message(rv: Review, tid: str, mid: str, body: str, who: str, expect: str | None = None,
+                 new_by: str | None = None, new_agent: object = _KEEP) -> dict:
+    """Change the text (and optionally the displayed attribution) of one of
+    your own messages before the other side has seen it. If an agent drafted
+    it, the drafted text stays in its history."""
     if not body.strip():
         raise ScrivError("A comment needs some text.")
+    if new_by is not None and not new_by.strip():
+        raise ScrivError("Commenter name cannot be empty.")
     with _locked(rv, expect, LIVE) as writes:
         t = _thread(rv, tid)
         m = next((x for x in t["messages"] if x["id"] == mid), None)
@@ -866,11 +1124,25 @@ def edit_message(rv: Review, tid: str, mid: str, body: str, who: str, expect: st
         if not can_edit(rv, m, who):
             raise ScrivError("Only your own messages can be edited, and only until the other side has seen them "
                              "(until the round next changes hands).")
-        if m.get("drafted_by"):
+        body_changed = body != m["body"]
+        if body_changed and m.get("drafted_by"):
             m.setdefault("draft_history", []).append(
                 {"body": m["body"], "at": m.get("edited_at") or m["at"], "by": who if m.get("edited_at") else m["drafted_by"]})
         m["body"] = body
-        m["edited_at"] = record.now()
+        if new_by is not None:
+            clean_by = new_by.strip()
+            if clean_by != who and not m.get("owner"):
+                m["owner"] = who
+            elif clean_by == who:
+                m.pop("owner", None)
+            m["by"] = clean_by
+        if new_agent is not _KEEP:
+            if isinstance(new_agent, str) and new_agent.strip():
+                m["agent"] = new_agent.strip()
+            else:
+                m.pop("agent", None)
+        if body_changed:
+            m["edited_at"] = record.now()
         writes[rv.record_rel] = record.dumps(rv.rec)
     return t
 
@@ -1110,10 +1382,12 @@ def revise_draft(rv: Review, did: str, body: str | None = None, wording: str | N
     return d
 
 
-def keep_all(rv: Review, who: str, expect: str | None = None) -> dict:
+def keep_all(rv: Review, who: str, expect: str | None = None, skip_stale_wording: bool = False) -> dict:
     """Keep every draft, in document order, in one transaction. A draft whose
     wording can no longer be applied (its passage changed, or an earlier draft
-    in this batch rewrote part of it) stays for the reviewer to edit or drop."""
+    in this batch rewrote part of it) stays for the reviewer to edit or drop,
+    unless `skip_stale_wording` is set, in which case drafts with a comment are
+    kept as comments without applying their wording."""
     order = {f: i for i, f in enumerate(rv.ms.sources)}
     refusal = "The draft's passage has been edited since it was written, so its wording was not applied."
     with _locked(rv, expect, OPEN) as writes:
@@ -1130,7 +1404,11 @@ def keep_all(rv: Review, who: str, expect: str | None = None) -> dict:
             if d["wording"] is not None:
                 cur = rv.text(rel)
                 if w["state"] != "ok" or w["how"] == "edited" or cur[s:e] != d["anchor"]["exact"]:
-                    left.append({"id": d["id"], "reason": refusal})
+                    if skip_stale_wording and d.get("body") and d["body"].strip():
+                        _keep(rv, d, d["anchor"], who, None, writes, wording=None)
+                        kept.append(d["id"])
+                    else:
+                        left.append({"id": d["id"], "reason": refusal})
                     continue
                 if s < reach.get(rel, 0):
                     left.append({"id": d["id"], "reason": "It overlaps a draft kept just before it, so its wording "
@@ -1161,6 +1439,16 @@ def keep_all(rv: Review, who: str, expect: str | None = None) -> dict:
         if kept:
             writes[rv.record_rel] = record.dumps(rv.rec)
     return {"kept": kept, "left": left}
+
+
+def drop_all(rv: Review, expect: str | None = None) -> dict:
+    """Drop every pending draft in one transaction."""
+    with _locked(rv, expect, OPEN) as writes:
+        ds = read_json(rv.root / rv.drafts_rel, [])
+        dropped = [d["id"] for d in ds]
+        if dropped:
+            writes[rv.drafts_rel] = "[]"
+    return {"dropped": dropped}
 
 
 def _keep(rv: Review, d: dict, anchor: dict, who: str, was: str | None, writes: dict,
@@ -1205,7 +1493,7 @@ def _apply_wording(rv: Review, anchor: dict, wording: str, writes: dict, refusal
 
 
 def triage(rv: Review, did: str, keep: bool, who: str, body: str | None = None,
-           wording: str | None = None, expect: str | None = None) -> dict | None:
+           wording: str | None = None, expect: str | None = None, clear_wording: bool = False) -> dict | None:
     """Keep a draft as the reviewer's own (applying any wording as a real edit),
     or drop it."""
     with _locked(rv, expect, OPEN) as writes:
@@ -1213,12 +1501,15 @@ def triage(rv: Review, did: str, keep: bool, who: str, body: str | None = None,
         d = next((x for x in ds if x["id"] == did), None)
         if d is None:
             raise ScrivError(f"No draft {did}")
+        if keep:
+            body = d["body"] if body is None else body
+            wording = None if clear_wording else (d["wording"] if wording is None else wording)
+            if wording is None and not (body and body.strip()):
+                raise ScrivError("This draft is a line edit with no comment; drop it instead.")
         ds.remove(d)
         writes[rv.drafts_rel] = json.dumps(ds, indent=2, ensure_ascii=False)
         if not keep:
             return None
-        body = d["body"] if body is None else body
-        wording = d["wording"] if wording is None else wording
         anchor, was = d["anchor"], None
         if wording is not None:
             was = anchor["exact"]
