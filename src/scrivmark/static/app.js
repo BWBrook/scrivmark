@@ -1,6 +1,6 @@
 "use strict";
 
-const S = { st: null, key: null, editing: null, active: null, cur: -1, selPosted: false, compose: {}, open: new Set(), popDraft: null, edits: {}, markup: "all", orig: null };
+const S = { st: null, key: null, editing: null, active: null, cur: -1, selPosted: false, compose: {}, open: new Set(), popDraft: null, edits: {}, markup: "all", orig: null, compare: null };
 const F = { open: false, resolved: true, notes: true };
 try {
   F.resolved = localStorage.getItem("scrivmark-show-resolved") !== "off";
@@ -12,6 +12,7 @@ function syncBodyClasses() {
   document.body.classList.toggle("queue-open", Q.open);
   document.body.classList.toggle("hide-resolved", !F.resolved);
   document.body.classList.toggle("hide-notes", !F.notes);
+  document.body.classList.toggle("compare-mode", !!S.compare);
 }
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
@@ -218,11 +219,13 @@ function setMarkup(val) {
     try { localStorage.setItem("scrivmark-markup", v); } catch { /* ignore */ }
   }
   if (v === "original") {
+    if (S.compare) { S.compare = null; $("#comparebar").hidden = true; syncBodyClasses(); }
     closePop();
     tool.hidden = true;
     if (S.st) showOriginal();
     return;
   }
+  if (S.compare) return;
   if (wasOrig && S.st) {
     if (S.origNotice) { S.origNotice = false; notice(""); }
     draw();
@@ -312,6 +315,12 @@ function draw() {
   const r = st.round;
   const who = st.me ? ` · you are ${st.me}` : "";
   $("#roundid").textContent = r ? `${r.id} · ${st.mode === "author" ? "from " + r.reviewer.name : "reviewing " + r.author_branch}${who}` : st.branch;
+  if (S.compare) {
+    drawCounts();
+    drawCompare();
+    return;
+  }
+  $("#comparebar").hidden = true;
   if (S.markup === "original") {
     drawCounts();
     showOriginal();
@@ -1221,7 +1230,7 @@ document.addEventListener("selectionchange", () => {
 });
 
 async function onSelection() {
-  if (!S.st || !S.st.round || readonly() || S.editing || S.markup === "original") return;
+  if (!S.st || !S.st.round || readonly() || S.editing || S.markup === "original" || S.compare) return;
   const s = currentSelection();
   if (!s) {
     tool.hidden = true;
@@ -1268,14 +1277,15 @@ tool.addEventListener("click", e => {
     }
   };
   ta.addEventListener("keydown", ev => { if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) send(); if (ev.key === "Escape") closePop(); });
-  pop.replaceChildren(
+  pop.replaceChildren(...[
     el("div", { class: "muted" }, act === "comment" ? "Comment on the selection" : "Ask your agent about the selection"),
     ta, act === "ask" ? el("div", { class: "muted small" }, "Asks and their answers are kept in the review record when the round is handed on.") : null,
     el("div", { class: "acts" }, el("button", { class: "primary", onclick: send }, act === "comment" ? "Comment" : "Queue question"),
       el("button", { onclick: () => { S.popDraft = null; saveWork(true, "pop|"); closePop(); } }, "Cancel")),
     kept ? el("div", { class: "muted small" }, "Your earlier text, kept from before.") : null,
     other ? el("div", { class: "muted small" }, `You also have unsent text about “${(other.quote || "").slice(0, 40)}”. `,
-      el("button", { onclick: () => { ta.value = other.text; remember(); ta.focus(); } }, "Use it here")) : null);
+      el("button", { onclick: () => { ta.value = other.text; remember(); ta.focus(); } }, "Use it here")) : null,
+  ].filter(Boolean));
   place(pop, s.rect);
   ta.focus();
 });
@@ -1336,6 +1346,12 @@ async function startEdit(block) {
 // ------------------------------------------------------------------ navigation
 
 function queue() {
+  if (S.compare) {
+    const marks = $$(".scrv-del, .scrv-ins, .scrv-old, .scrv-ins-block", doc);
+    const paired = x => x.classList.contains("scrv-ins") && x.previousSibling
+      && x.previousSibling.nodeType === 1 && x.previousSibling.classList.contains("scrv-del");
+    return marks.filter(x => !paired(x));
+  }
   const st = S.st, open = st.threads.filter(t => t.status === "open");
   const outside = [...$$(".row[data-q]", $("#files")), ...$$(".card.orphan.open, .card.draft, .card.ask", margin)];
   const marks = open.map(t => $(`.scrv-hl[data-t="${t.id}"]`, doc) || t._mark).filter(Boolean);
@@ -1621,9 +1637,9 @@ document.addEventListener("click", e => {
 
 // ------------------------------------------------------------------ round lifecycle GUI
 
-const roundbox = $("#roundbox"), preflightbox = $("#preflightbox");
+const roundbox = $("#roundbox"), preflightbox = $("#preflightbox"), comparebox = $("#comparebox");
 
-for (const dlg of [roundbox, preflightbox]) {
+for (const dlg of [roundbox, preflightbox, comparebox]) {
   dlg.addEventListener("click", e => { if (e.target === dlg) dlg.close(); });
 }
 for (const btn of $$("[data-close]")) {
@@ -1672,6 +1688,7 @@ function renderRoundBox(info) {
   if (cur && cur.author_branch && info.branches.includes(cur.author_branch)) {
     curActs.push(el("button", { onclick: ev => runRoundAction("/api/round/checkout", { branch: cur.author_branch }, ev.currentTarget, "Switching…", () => `Switched to ${cur.author_branch}.`) }, `Switch to ${cur.author_branch}`));
   }
+  curActs.push(el("button", { onclick: () => { roundbox.close(); openCompareBox("offline"); } }, "Compare / Import offline…"));
   const curSummary = cur
     ? `${cur.id} · ${cur.status} · base branch ${cur.author_branch} · reviewer ${cur.reviewer.name}${cur.author ? ` · author ${cur.author.name}` : ""}`
     : `On branch ${info.branch} (no active review round).`;
@@ -1887,6 +1904,286 @@ async function openPreflight(step, cachedInfo = null) {
   await refresh();
 }
 
+// ------------------------------------------------------------------ compare & offline import
+
+const CMP = { tab: "offline", files: [], baseRef: "", targetRef: "__WORKTREE__", intoCurrent: false, authorBranch: "", reviewer: "", statement: "" };
+
+$("#comparebtn").onclick = () => openCompareBox();
+
+function guessTarget(name, sources, proseFiles) {
+  const norm = (name || "").replace(/\\/g, "/").replace(/^\.\//, "");
+  if (sources.includes(norm)) return norm;
+  const base = norm.split("/").pop();
+  const hits = sources.filter(f => f.split("/").pop() === base);
+  if (hits.length === 1) return hits[0];
+  if (proseFiles.length === 1) return proseFiles[0];
+  return sources[0] || "";
+}
+
+async function openCompareBox(tab = null) {
+  if (tab) CMP.tab = tab;
+  const body = $("#comparebody");
+  body.replaceChildren(el("p", { class: "loading" }, "Loading versions…"));
+  if (!comparebox.open) comparebox.showModal();
+  let refs;
+  try { refs = await api("/api/refs", undefined, "Loading versions…"); }
+  catch (e) { body.replaceChildren(el("div", { class: "dlg-warn" }, e.message)); return; }
+  CMP.refs = refs;
+  const canIntoCurrent = S.st && S.st.mode === "reviewer";
+  if (!canIntoCurrent) CMP.intoCurrent = false;
+  if (!CMP.authorBranch || !refs.branches.includes(CMP.authorBranch)) {
+    CMP.authorBranch = (S.st && S.st.round && refs.branches.includes(S.st.round.author_branch) && S.st.round.author_branch)
+      || (refs.branches.includes(refs.current_branch) && refs.current_branch)
+      || (refs.branches.includes("main") && "main")
+      || refs.branches[0] || refs.current_branch;
+  }
+  if (!CMP.baseRef) {
+    CMP.baseRef = (S.st && S.st.round && refs.branches.includes(S.st.round.author_branch) && S.st.round.author_branch)
+      || (S.st && S.st.round && S.st.round.base)
+      || (refs.branches.includes("main") && refs.current_branch !== "main" ? "main" : null)
+      || (refs.commits[1] && refs.commits[1].sha)
+      || (refs.commits[0] && refs.commits[0].sha)
+      || "HEAD";
+  }
+  renderCompareBox();
+}
+
+function refOptions(refs, includeWorktree) {
+  const groups = [];
+  if (includeWorktree) {
+    groups.push(el("option", { value: "__WORKTREE__" }, `Working tree (${refs.current_branch})`));
+  }
+  const addGroup = (label, opts) => {
+    if (!opts.length) return;
+    groups.push(el("optgroup", { label }, ...opts.map(([v, txt]) => el("option", { value: v }, txt))));
+  };
+  addGroup("Branches", refs.branches.map(b => [b, b]));
+  addGroup("Review rounds", refs.review_branches.map(b => [b, b]));
+  addGroup("Tags", refs.tags.map(t => [t, t]));
+  addGroup("Recent commits", refs.commits.map(c => [c.sha, `${c.short} · ${c.date} · ${short(c.subject, 50)}`]));
+  return groups;
+}
+
+function renderCompareBox() {
+  const body = $("#comparebody"), refs = CMP.refs;
+  const tabs = el("div", { class: "dlg-tabs", role: "tablist" },
+    el("button", { class: `dlg-tab${CMP.tab === "offline" ? " on" : ""}`, role: "tab", "aria-selected": String(CMP.tab === "offline"),
+      onclick: () => { CMP.tab = "offline"; renderCompareBox(); } }, "Import offline edit"),
+    el("button", { class: `dlg-tab${CMP.tab === "refs" ? " on" : ""}`, role: "tab", "aria-selected": String(CMP.tab === "refs"),
+      onclick: () => { CMP.tab = "refs"; renderCompareBox(); } }, "Compare git versions"));
+
+  if (CMP.tab === "offline") {
+    const fileIn = el("input", { type: "file", multiple: "", accept: ".md,.qmd,.markdown,.tex,.ltx,.bib,.yaml,.yml,.json,.txt" });
+    const addFiles = async fileList => {
+      for (const f of Array.from(fileList || [])) {
+        if (f.size > 10 * 1024 * 1024) { notice(`${f.name} is larger than 10 MB.`, 6000); continue; }
+        const text = await f.text();
+        const target = guessTarget(f.name, refs.sources, refs.files);
+        const existing = CMP.files.find(x => x.name === f.name);
+        if (existing) { existing.text = text; existing.target = target; }
+        else CMP.files.push({ name: f.name, target, text });
+      }
+      renderCompareBox();
+    };
+    fileIn.addEventListener("change", () => addFiles(fileIn.files));
+    const dz = el("div", { class: "dropzone", tabindex: "0", role: "button",
+      onclick: () => fileIn.click(),
+      onkeydown: e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileIn.click(); } } },
+      fileIn,
+      el("div", {}, el("b", {}, "Drop edited manuscript file(s) here"), " or click to browse"),
+      el("div", { class: "muted small" }, `Turns offline edits (.md, .qmd, .tex, .bib) into live tracked changes. Manuscript files: ${refs.sources.join(", ")}`));
+    dz.addEventListener("dragover", e => { e.preventDefault(); dz.classList.add("over"); });
+    dz.addEventListener("dragleave", () => dz.classList.remove("over"));
+    dz.addEventListener("drop", e => { e.preventDefault(); dz.classList.remove("over"); addFiles(e.dataTransfer.files); });
+
+    const fileRows = CMP.files.map((item, idx) => {
+      const sel = el("select", { "aria-label": `Target file for ${item.name}` },
+        ...refs.sources.map(s => el("option", { value: s }, s)));
+      sel.value = item.target;
+      sel.onchange = () => { item.target = sel.value; };
+      return el("div", { class: "file-row" },
+        el("span", { class: "f-name", title: item.name }, item.name),
+        el("span", { class: "muted small" }, "→"),
+        sel,
+        el("button", { class: "small", title: "Remove", onclick: () => { CMP.files.splice(idx, 1); renderCompareBox(); } }, "×"));
+    });
+
+    const canIntoCurrent = S.st && S.st.mode === "reviewer";
+    const rNew = el("input", { type: "radio", name: "cmp-dest", value: "new" });
+    rNew.checked = !CMP.intoCurrent;
+    rNew.onchange = () => { CMP.intoCurrent = false; renderCompareBox(); };
+    const rCur = el("input", { type: "radio", name: "cmp-dest", value: "cur" });
+    rCur.checked = CMP.intoCurrent;
+    rCur.onchange = () => { CMP.intoCurrent = true; renderCompareBox(); };
+
+    const brSel = el("select", { "aria-label": "Author branch" },
+      ...(refs.branches.length ? refs.branches : [refs.current_branch]).map(b => el("option", { value: b }, b)));
+    brSel.value = CMP.authorBranch;
+    brSel.onchange = () => { CMP.authorBranch = brSel.value; };
+    const revIn = el("input", { type: "text", class: "dlg-input", placeholder: "Collaborator name (optional, defaults to you)", value: CMP.reviewer });
+    revIn.oninput = () => { CMP.reviewer = revIn.value; };
+    const stmtIn = el("input", { type: "text", class: "dlg-input", placeholder: "Review statement (optional)", value: CMP.statement });
+    stmtIn.oninput = () => { CMP.statement = stmtIn.value; };
+
+    const buildFileMap = () => {
+      const map = {};
+      for (const item of CMP.files) map[item.target] = item.text;
+      return map;
+    };
+    const previewBtn = el("button", { onclick: async ev => {
+      const btn = ev.currentTarget, old = btn.textContent;
+      btn.disabled = true; btn.textContent = "Comparing…";
+      try {
+        const files = buildFileMap();
+        const base = CMP.intoCurrent ? "__WORKTREE__" : CMP.authorBranch;
+        const res = await api("/api/compare", { kind: "offline", files, base }, "Building redline preview…");
+        S.compare = {
+          kind: "offline", result: res,
+          offlinePayload: {
+            files, into_current: CMP.intoCurrent, author_branch: CMP.authorBranch,
+            reviewer: CMP.reviewer.trim() || undefined, statement: CMP.statement.trim() || undefined,
+          },
+        };
+        comparebox.close();
+        draw();
+      } catch (e) { fail(e); } finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = old; } }
+    } }, "Preview redline");
+    previewBtn.disabled = !CMP.files.length;
+
+    const importBtn = el("button", { class: "primary", onclick: ev => doOfflineImport({
+      files: buildFileMap(), into_current: CMP.intoCurrent, author_branch: CMP.authorBranch,
+      reviewer: CMP.reviewer.trim() || undefined, statement: CMP.statement.trim() || undefined,
+    }, ev.currentTarget) }, CMP.intoCurrent ? "Import into current round" : "Import as tracked changes");
+    importBtn.disabled = !CMP.files.length;
+
+    body.replaceChildren(...[
+      tabs,
+      dz,
+      CMP.files.length ? el("section", { class: "dlg-sec" }, el("h3", {}, `Staged files (${CMP.files.length})`), ...fileRows) : null,
+      el("section", { class: "dlg-sec" },
+        el("h3", {}, "Where to import"),
+        canIntoCurrent ? el("div", { class: "radio-row" },
+          el("label", {}, rNew, "Start a new review round"),
+          el("label", {}, rCur, `Import into current open round (${S.st.round.id})`)) : null,
+        CMP.intoCurrent
+          ? el("div", { class: "muted small" }, "Writes the uploaded file(s) onto this open review branch; every edit immediately becomes a live tracked change.")
+          : el("div", { class: "dlg-form" },
+              el("label", {}, "Base branch"), brSel,
+              el("label", {}, "Edited by"), revIn,
+              el("label", {}, "Statement"), stmtIn)),
+      el("div", { class: "dlg-acts end" },
+        el("button", { onclick: () => comparebox.close() }, "Cancel"),
+        previewBtn,
+        importBtn),
+    ].filter(Boolean));
+    return;
+  }
+
+  // Tab 2: Compare two git versions
+  const baseSel = el("select", { "aria-label": "Base version" }, ...refOptions(refs, false));
+  baseSel.value = CMP.baseRef;
+  if (!baseSel.value && baseSel.options.length) { baseSel.selectedIndex = 0; CMP.baseRef = baseSel.value; }
+  baseSel.onchange = () => { CMP.baseRef = baseSel.value; };
+
+  const targetSel = el("select", { "aria-label": "Target version" }, ...refOptions(refs, true));
+  targetSel.value = CMP.targetRef;
+  if (!targetSel.value && targetSel.options.length) { targetSel.selectedIndex = 0; CMP.targetRef = targetSel.value; }
+  targetSel.onchange = () => { CMP.targetRef = targetSel.value; };
+
+  body.replaceChildren(
+    tabs,
+    el("section", { class: "dlg-sec" },
+      el("h3", {}, "Compare two manuscript versions (read-only)"),
+      el("div", { class: "dlg-form" },
+        el("label", {}, "Base (older)"), baseSel,
+        el("label", {}, "Target (newer)"), targetSel),
+      el("div", { class: "muted small" }, "Shows a full tracked-changes redline between any two branches, tags, commits, or your working tree without changing files.")),
+    el("div", { class: "dlg-acts end" },
+      el("button", { onclick: () => comparebox.close() }, "Cancel"),
+      el("button", { onclick: () => {
+        if (targetSel.value === "__WORKTREE__") { notice("Working tree can only be the newer (target) side.", 4000); return; }
+        const tmp = CMP.baseRef; CMP.baseRef = CMP.targetRef; CMP.targetRef = tmp; renderCompareBox();
+      } }, "Swap ⇄"),
+      el("button", { class: "primary", onclick: async ev => {
+        const btn = ev.currentTarget, old = btn.textContent;
+        btn.disabled = true; btn.textContent = "Comparing…";
+        try {
+          const res = await api("/api/compare", { kind: "refs", base: baseSel.value, target: targetSel.value }, "Comparing versions…");
+          S.compare = { kind: "refs", result: res };
+          comparebox.close();
+          draw();
+        } catch (e) { fail(e); } finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = old; } }
+      } }, "Compare versions")));
+}
+
+async function doOfflineImport(payload, btn) {
+  const old = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "Importing…"; }
+  try {
+    const body = { ...payload };
+    if (body.into_current) body.rev = S.st.rev;
+    const res = await api("/api/compare/import", body, "Importing offline edits…");
+    S.compare = null;
+    CMP.files = [];
+    if (comparebox.open) comparebox.close();
+    $("#comparebar").hidden = true;
+    await load(true);
+    const where = res.into_current ? `current round ${res.round}` : `new review round ${res.round}`;
+    notice(`Imported ${res.files.join(", ")} into ${where}: ${res.changes} live tracked edit${res.changes === 1 ? "" : "s"} ready to review.`, 10000);
+  } catch (e) {
+    fail(e);
+  } finally {
+    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = old; }
+  }
+}
+
+function drawCompare() {
+  if (!S.compare) return;
+  syncBodyClasses();
+  const res = S.compare.result;
+  if (S.markup === "original") { S.markup = "all"; document.body.dataset.markup = "all"; $("#markup").value = "all"; }
+  doc.innerHTML = res.html;
+  margin.replaceChildren();
+  closePop();
+  tool.hidden = true;
+  for (const img of $$("img", doc)) {
+    img.classList.add("zoomable");
+    img.title = "Click to zoom";
+    img.addEventListener("click", e => { e.stopPropagation(); openZoom(img); });
+  }
+  for (const a of $$('a[href^="#ref-"]', doc)) {
+    const ref = document.getElementById(a.getAttribute("href").slice(1));
+    if (ref) a.title = ref.textContent.trim().replace(/\s+/g, " ");
+  }
+  const n = (res.changes || []).length;
+  const targetLabel = res.target_label || (res.files || []).join(", ");
+  const summary = n
+    ? `${n} change${n === 1 ? "" : "s"} in ${(res.files_changed || []).join(", ")}`
+    : "No differences found";
+  const bar = $("#comparebar");
+  bar.replaceChildren(
+    el("div", { class: "cmp-info" },
+      el("span", { class: "badge compare" }, S.compare.kind === "offline" ? "Offline preview" : "Compare"),
+      el("span", {}, `${res.base_label} → ${targetLabel}`),
+      el("span", { class: "muted" }, `· ${summary}`)),
+    el("div", { class: "cmp-acts" },
+      S.compare.kind === "offline" && S.compare.offlinePayload
+        ? el("button", { class: "primary", onclick: ev => doOfflineImport(S.compare.offlinePayload, ev.currentTarget) },
+            S.compare.offlinePayload.into_current ? "Import into current round" : "Import as tracked changes")
+        : null,
+      el("button", { onclick: () => openCompareBox(S.compare.kind) }, "Change…"),
+      el("button", { onclick: () => exitCompare() }, "Exit compare")));
+  bar.hidden = false;
+  if (F.open) buildOutline();
+}
+
+function exitCompare() {
+  if (!S.compare) return;
+  S.compare = null;
+  $("#comparebar").hidden = true;
+  draw();
+}
+
 // ------------------------------------------------------------------ reading tab
 
 const link = new BroadcastChannel("scrivmark-follow");
@@ -1917,16 +2214,18 @@ link.onmessage = e => {
 
 document.addEventListener("keydown", e => {
   if (e.target.closest("textarea, input, select") || e.metaKey || e.ctrlKey || e.altKey) return;
-  if (roundbox.open || preflightbox.open || $("#helpbox").open || zoombox.open) return;
+  if (roundbox.open || preflightbox.open || comparebox.open || $("#helpbox").open || zoombox.open) return;
   if (e.key === "j") step(1);
   if (e.key === "k") step(-1);
   if (e.key === "?") $("#helpbox").showModal();
   if (e.key === "q") toggleQueue();
   if (e.key === "o") toggleOutline();
   if (e.key === "r") openRoundBox();
+  if (e.key === "c") openCompareBox();
   if (e.key === "Escape") {
     if (F.open) toggleOutline(false);
     else if (Q.open) toggleQueue(false);
+    else if (S.compare) exitCompare();
   }
 });
 addEventListener("resize", () => S.st && layoutMargin());

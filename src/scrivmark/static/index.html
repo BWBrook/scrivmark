@@ -24,6 +24,7 @@
       <option value="none">No markup</option>
       <option value="original">Original</option>
     </select>
+    <button id="comparebtn" title="Compare versions or import an offline edit (c)" aria-haspopup="dialog">Compare</button>
     <button id="outlinebtn" title="Sections and display filters (o)" aria-expanded="false" aria-controls="outline">§</button>
     <button id="queuebtn" title="Everything in this round, filtered (q)" aria-expanded="false" aria-controls="queue">Items</button>
     <button id="help" title="How this works">?</button>
@@ -31,6 +32,7 @@
 </header>
 <div id="busy" hidden role="status" aria-live="polite"><div class="busybar"></div><span class="busylabel"></span></div>
 <div id="notice" hidden></div>
+<div id="comparebar" hidden role="region" aria-label="Compare mode"></div>
 <div id="statement" hidden></div>
 <div id="hint" hidden></div>
 <div id="files" hidden></div>
@@ -80,6 +82,13 @@
   </div>
   <div id="pf-body"><p class="loading">Checking round…</p></div>
 </dialog>
+<dialog id="comparebox" aria-label="Compare &amp; import offline edits">
+  <div class="dlg-head">
+    <h2>Compare &amp; import</h2>
+    <button class="dlg-x" data-close="comparebox" title="Close (Esc)">×</button>
+  </div>
+  <div id="comparebody"><p class="loading">Loading versions…</p></div>
+</dialog>
 <dialog id="zoombox" aria-label="Figure">
   <div class="zoombar">
     <button data-z="out" title="Zoom out (−)">−</button>
@@ -101,8 +110,9 @@
     <li><b>Markup view:</b> switch between <i>All markup</i>, <i>Simple markup</i> (clean text with left change bars + comments), <i>No markup</i> (clean reading view in this tab), and <i>Original</i> (the manuscript before this round began). Need a synced second tab on another monitor? <a href="/read" target="scrivmark-read">Open clean reading tab ↗</a>.</li>
     <li><b>Display &amp; sections (§):</b> toggle resolved comments or source notes, and jump to any section or file.</li>
     <li><b>Review rounds:</b> click the round pill at top-left (or press <kbd>r</kbd>) to start a new round, switch rounds or persona, return a review, respond for sign-off, close &amp; merge, or fetch from origin — no terminal needed.</li>
+    <li><b>Compare &amp; import offline edits:</b> click <b>Compare</b> (or press <kbd>c</kbd>) to compare any two git versions as a redline, or drop an offline-edited <code>.md</code>/<code>.qmd</code>/<code>.tex</code> file to preview its redline and import it into a review round as live tracked changes.</li>
     <li><b>Items</b> lists every change, comment, draft and ask, by section, with filters; click one to go to it.</li>
-    <li><b>Keys:</b> <kbd>j</kbd>/<kbd>k</kbd> move through unresolved items; <kbd>q</kbd> opens Items; <kbd>o</kbd> opens sections &amp; filters; <kbd>r</kbd> opens Review rounds.</li>
+    <li><b>Keys:</b> <kbd>j</kbd>/<kbd>k</kbd> move through unresolved items; <kbd>q</kbd> opens Items; <kbd>o</kbd> opens sections &amp; filters; <kbd>r</kbd> opens Review rounds; <kbd>c</kbd> opens Compare &amp; import.</li>
   </ul>
   <form method="dialog"><button>Got it</button></form>
 </dialog>

@@ -463,6 +463,105 @@ def export_(round_id: Annotated[Optional[str], typer.Argument(help="Round to exp
         typer.echo(text, nl=False)
 
 
+def _read_offline_path(p: Path) -> str:
+    if not p.is_file():
+        raise ScrivError(f"File not found: {p}")
+    try:
+        return p.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        raise ScrivError(f"{p} is not UTF-8 text: {e}") from e
+
+
+@app.command("compare")
+def compare_(
+    first: Annotated[str, typer.Argument(help="Git ref (e.g. main, HEAD~1, A..B) or path to an offline-edited file.")],
+    second: Annotated[Optional[str], typer.Argument(help="Second git ref (default: working tree when first is a ref).")] = None,
+    target: Annotated[Optional[str], typer.Option("--target", help="Manuscript file path when comparing a renamed offline file.")] = None,
+    base: Annotated[Optional[str], typer.Option("--base", help="Git ref to compare an offline file against (default: working tree).")] = None,
+    html: Annotated[bool, typer.Option("--html", help="Emit standalone redline HTML.")] = False,
+    output: Annotated[Optional[Path], typer.Option("-o", "--output", help="Write HTML output to this file.")] = None,
+    as_json: Json = False,
+):
+    """Compare two git versions, or preview an offline-edited file as a redline without changing anything."""
+    from . import compare
+
+    root = _root()
+    ms = config.load(root)
+    maybe_file = Path(first).expanduser()
+    if second is None and maybe_file.is_file() and not gitutil.ok(root, "rev-parse", "--verify", "-q", f"{first}^{{commit}}"):
+        rel = compare.match_target(ms, maybe_file.name, target)
+        res = compare.compare_offline(root, {rel: _read_offline_path(maybe_file)},
+                                      base_ref=base or compare.WORKTREE, include_html=html or bool(output))
+    else:
+        if second is None and ".." in first:
+            a, _, b = first.partition("..")
+            base_ref, target_ref = a or "HEAD", b or compare.WORKTREE
+        else:
+            base_ref, target_ref = first, second or compare.WORKTREE
+        res = compare.compare_refs(root, base_ref, target_ref, include_html=html or bool(output))
+    if html or output:
+        doc = compare.html_document(res)
+        if output:
+            output.write_text(doc, encoding="utf-8")
+            typer.echo(f"Wrote {output}", err=True)
+        else:
+            typer.echo(doc, nl=False)
+        return
+    out = {k: v for k, v in res.items() if k != "html"}
+    lines = [f"Compare {res['base_label']} → {res.get('target_label') or ', '.join(res.get('files', []))}: "
+             f"{len(res['changes'])} change(s) across {len(res['files_changed'])} file(s)"]
+    for c in res["changes"]:
+        if c["type"] == "move":
+            lines.append(f"  {c['id']:>5}  {c['file']}:{c['line']}  moved from line {c.get('from_line', '?')}: {_short(c['new'])!r}")
+        else:
+            lines.append(f"  {c['id']:>5}  {c['file']}:{c['line']}  {_short(c['base'])!r} → {_short(c['new'])!r}")
+    _emit(out, as_json, "\n".join(lines))
+
+
+@app.command("import")
+def import_(
+    files: Annotated[list[Path], typer.Argument(help="Offline-edited manuscript file(s) to turn into tracked changes.")],
+    target: Annotated[Optional[str], typer.Option("--target", help="Manuscript file path (when importing a single renamed file).")] = None,
+    as_: Annotated[Optional[str], typer.Option("--as", help="Name of the collaborator who made the offline edits.")] = None,
+    initials: Annotated[Optional[str], typer.Option(help="Collaborator initials (default: derived from --as).")] = None,
+    branch: Annotated[Optional[str], typer.Option("--branch", help="Author branch to start the new round from.")] = None,
+    statement: Annotated[Optional[str], typer.Option(help="Review statement for the new round.")] = None,
+    into_current: Annotated[bool, typer.Option("--into-current", help="Import into the currently checked-out open review round.")] = False,
+    dry_run: DryRun = False,
+    as_json: Json = False,
+):
+    """Turn offline-edited manuscript file(s) into live tracked changes in a scrivmark review round."""
+    from . import compare
+
+    root = _root()
+    ms = config.load(root)
+    if target and len(files) > 1:
+        raise ScrivError("--target applies only when importing a single file.")
+    incoming: dict[str, str] = {}
+    for p in files:
+        resolved = p.expanduser()
+        rel = compare.match_target(ms, resolved.name, target)
+        incoming[rel] = _read_offline_path(resolved)
+    if dry_run:
+        base_ref = compare.WORKTREE if into_current else (branch or gitutil.current_branch(root))
+        res = compare.compare_offline(root, incoming, base_ref=base_ref, include_html=False)
+        out = {k: v for k, v in res.items() if k != "html"}
+        lines = [f"Preview import into {'current round' if into_current else f'new round from {base_ref}'} (nothing changed): "
+                 f"{len(res['changes'])} tracked change(s) in {', '.join(res['files_changed']) or 'no files'}"]
+        for c in res["changes"]:
+            lines.append(f"  {c['id']:>5}  {c['file']}:{c['line']}  {_short(c['base'])!r} → {_short(c['new'])!r}")
+        _emit(out, as_json, "\n".join(lines))
+        return
+    res = compare.import_offline(
+        root, incoming, author_branch=branch, reviewer_name=as_, reviewer_initials=initials,
+        statement=statement, into_current=into_current,
+    )
+    where = f"current round {res['round']}" if res["into_current"] else f"new round {res['round']} (branch {res['branch']})"
+    _emit(res, as_json,
+          f"Imported {', '.join(res['files'])} into {where}: {res['changes']} live tracked change(s).\n"
+          "Run `scrivmark serve` to accept or reject changes one by one or in bulk.")
+
+
 @app.command()
 def status(as_json: Json = False):
     """Summarise the current round."""

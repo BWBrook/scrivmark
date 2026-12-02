@@ -24,7 +24,7 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Respon
 from starlette.routing import Route
 from watchfiles import awatch
 
-from . import config, figures, gitutil, latex, record, render, review, rounds
+from . import compare, config, figures, gitutil, latex, record, render, review, rounds
 from .blocks import guarded_segments, line_of
 from .errors import Conflict, ScrivError, StaleRevision
 from .selection import PLACEHOLDER, _plain, map_selection
@@ -335,11 +335,13 @@ def build_app(viewer: Viewer) -> Starlette:
         "/api/selection", "/api/source",
         "/api/round/start", "/api/round/open", "/api/round/request",
         "/api/round/act-as", "/api/round/checkout", "/api/round/fetch",
+        "/api/compare/import",
     )
     ALLOW_WAITING_PATHS = (
         "/api/selection",
         "/api/round/start", "/api/round/open", "/api/round/request",
         "/api/round/act-as", "/api/round/checkout", "/api/round/fetch",
+        "/api/compare/import",
     )
 
     def guard(handler, mutate: bool = False):
@@ -580,6 +582,58 @@ def build_app(viewer: Viewer) -> Starlette:
     def round_fetch(request: Request, b: dict):
         return JSONResponse(rounds.fetch_round(viewer.root))
 
+    MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+
+    def _check_upload_files(raw) -> dict[str, str]:
+        if not isinstance(raw, dict) or not raw:
+            raise ScrivError("Select at least one file to compare or import.")
+        total = 0
+        out: dict[str, str] = {}
+        for k, v in raw.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise ScrivError("Uploaded files must be UTF-8 text.")
+            total += len(v.encode("utf-8", errors="ignore"))
+            if total > MAX_UPLOAD_BYTES:
+                raise ScrivError("Uploaded files exceed the 10 MB limit.")
+            out[k] = v
+        return out
+
+    def refs_info(request: Request, b: dict):
+        return JSONResponse(compare.list_refs(viewer.root))
+
+    def compare_view(request: Request, b: dict):
+        kind = b.get("kind") or ("offline" if b.get("files") else "refs")
+        if kind == "offline":
+            files = _check_upload_files(b.get("files"))
+            base = (b.get("base") or "").strip() or compare.WORKTREE
+            return JSONResponse(compare.compare_offline(viewer.root, files, base_ref=base))
+        base = (b.get("base") or "").strip()
+        target = (b.get("target") or "").strip() or compare.WORKTREE
+        if not base:
+            raise ScrivError("Choose a base version to compare from.")
+        return JSONResponse(compare.compare_refs(viewer.root, base, target))
+
+    def compare_import(request: Request, b: dict):
+        files = _check_upload_files(b.get("files"))
+        into_current = bool(b.get("into_current", False))
+        if into_current:
+            rv = viewer.need()
+            if viewer.mode(rv) == "waiting":
+                raise ScrivError("It is the other side's turn in this round, so you cannot import into it.")
+            if not b.get("rev") or rv.rev() != b.get("rev"):
+                raise StaleRevision("The round changed before the import; please try again.")
+        res = compare.import_offline(
+            viewer.root,
+            files,
+            author_branch=(b.get("author_branch") or "").strip() or None,
+            reviewer_name=(b.get("reviewer") or "").strip() or None,
+            reviewer_initials=(b.get("initials") or "").strip() or None,
+            statement=(b.get("statement") or "").strip() or None,
+            into_current=into_current,
+            expect=b.get("rev") if into_current else None,
+        )
+        return JSONResponse(res)
+
     def state(request: Request, b: dict):
         return JSONResponse(viewer.state())
 
@@ -747,6 +801,9 @@ def build_app(viewer: Viewer) -> Starlette:
         Route("/api/clean", guard(clean)),
         Route("/api/original", guard(original)),
         Route("/api/rounds", guard(rounds_info)),
+        Route("/api/refs", guard(refs_info)),
+        Route("/api/compare", guard(compare_view), methods=["POST"]),
+        Route("/api/compare/import", guard(compare_import, True), methods=["POST"]),
         Route("/api/preflight", guard(preflight)),
         Route("/api/summary", guard(summary)),
         Route("/api/events", guard(events)),
