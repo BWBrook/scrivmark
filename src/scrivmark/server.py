@@ -490,9 +490,20 @@ def build_app(viewer: Viewer) -> Starlette:
 
     async def static(request: Request):
         name = request.path_params["name"]
-        if name not in ("app.js", "app.css", "read.js"):
+        types = {
+            "app.js": "text/javascript; charset=utf-8",
+            "app.css": "text/css; charset=utf-8",
+            "read.js": "text/javascript; charset=utf-8",
+            "icon.svg": "image/svg+xml",
+            "icon.ico": "image/x-icon",
+        }
+        if name not in types:
             return Response(status_code=404)
-        return Response((STATIC / name).read_text(), media_type=mimetypes.guess_type(name)[0],
+        return Response((STATIC / name).read_bytes(), media_type=types[name],
+                        headers={"Cache-Control": "no-cache"})
+
+    async def favicon(request: Request):
+        return Response((STATIC / "icon.ico").read_bytes(), media_type="image/x-icon",
                         headers={"Cache-Control": "no-cache"})
 
     async def repo_file(request: Request):
@@ -980,6 +991,7 @@ def build_app(viewer: Viewer) -> Starlette:
     routes = [
         Route("/", index),
         Route("/read", reading),
+        Route("/favicon.ico", favicon),
         Route("/static/{name}", static),
         Route("/files/{path:path}", repo_file),
         Route("/png/{path:path}", figure_png),

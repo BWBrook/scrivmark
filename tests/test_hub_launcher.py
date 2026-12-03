@@ -114,7 +114,7 @@ def test_launcher_templates_and_desktop_install_uninstall(tmp_path, monkeypatch)
     vbs = launcher._wsl_vbs_script("Ubuntu-24.04", 8765, "/usr/bin/python3")
     assert "wsl.exe -d Ubuntu-24.04" in vbs and "http://localhost:8765" in vbs
 
-    # Native Linux desktop shortcut install & uninstall in mocked HOME
+    # Native Linux desktop shortcut + custom SVG icon install & uninstall in mocked HOME
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(launcher, "platform_kind", lambda: "linux")
     (tmp_path / "Desktop").mkdir()
@@ -122,14 +122,27 @@ def test_launcher_templates_and_desktop_install_uninstall(tmp_path, monkeypatch)
     assert res["desktop"]["installed"] is True
     assert (tmp_path / ".local/share/applications/scrivmark.desktop").exists()
     assert (tmp_path / "Desktop/scrivmark.desktop").exists()
+    assert (tmp_path / ".local/share/icons/hicolor/scalable/apps/scrivmark.svg").exists()
     un = launcher.uninstall()
-    assert len(un["desktop"]["removed"]) == 2
+    assert len(un["desktop"]["removed"]) == 3
     assert not (tmp_path / "Desktop/scrivmark.desktop").exists()
 
-    # macOS .app bundle install & uninstall in mocked HOME
+    # macOS .app bundle + custom .icns icon install & uninstall in mocked HOME
     monkeypatch.setattr(launcher, "platform_kind", lambda: "macos")
     res_mac = launcher.install(port=8765, service=False, desktop=True)
     app_dir = tmp_path / "Applications" / "Scrivmark.app"
     assert res_mac["desktop"]["installed"] is True and (app_dir / "Contents/MacOS/Scrivmark").exists()
+    assert (app_dir / "Contents/Resources/Scrivmark.icns").read_bytes().startswith(b"icns")
+    info_plist = plistlib.loads((app_dir / "Contents/Info.plist").read_bytes())
+    assert info_plist["CFBundleIconFile"] == "Scrivmark"
     launcher.uninstall()
     assert not app_dir.exists()
+
+
+def test_static_favicon_and_svg_icon_served(repo):
+    viewer = Viewer(repo)
+    c = TestClient(build_app(viewer), base_url="http://127.0.0.1")
+    r_svg = c.get("/static/icon.svg")
+    assert r_svg.status_code == 200 and r_svg.headers["content-type"].startswith("image/svg+xml")
+    r_fav = c.get("/favicon.ico")
+    assert r_fav.status_code == 200 and r_fav.content.startswith(b"\x00\x00\x01\x00")

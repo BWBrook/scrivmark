@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Rounded squircle app tile -->
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="#265f50"/>
+  <path d="M132 24 H380 C440 24 488 72 488 132 V216 C360 186 152 186 24 216 V132 C24 72 72 24 132 24 Z" fill="#327865" opacity="0.55"/>
+  <rect x="30" y="30" width="452" height="452" rx="102" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="5"/>
+
+  <!-- Page drop shadow -->
+  <path d="M112 102 H296 L360 166 V406 C360 420 349 431 335 431 H112 C98 431 87 420 87 406 V127 C87 113 98 102 112 102 Z" fill="#0d2922" opacity="0.26"/>
+
+  <!-- Manuscript page with folded top-right corner -->
+  <path d="M112 88 H294 L358 152 V394 C358 408 347 419 333 419 H112 C98 419 87 408 87 394 V113 C87 99 98 88 112 88 Z" fill="#fdfcf9"/>
+  <path d="M294 152 H358 V163 H305 C298 163 294 159 294 152 Z" fill="#cbc3b4" opacity="0.45"/>
+  <path d="M294 88 V132 C294 143 303 152 314 152 H358 Z" fill="#e0dace"/>
+
+  <!-- Title bar & neutral prose line -->
+  <rect x="118" y="130" width="136" height="24" rx="12" fill="#1f2328"/>
+  <rect x="118" y="170" width="198" height="14" rx="7" fill="#b4bac2"/>
+
+  <!-- Tracked deletion (coral pill + bold red strikethrough) -->
+  <rect x="114" y="200" width="176" height="38" rx="11" fill="#fde3e1"/>
+  <rect x="128" y="213" width="148" height="12" rx="6" fill="#d9534f" opacity="0.46"/>
+  <rect x="120" y="215" width="164" height="8" rx="4" fill="#b3261e"/>
+
+  <!-- Tracked insertion (mint pill + bold green text & underline) -->
+  <rect x="114" y="252" width="204" height="40" rx="11" fill="#d9f3e2"/>
+  <rect x="128" y="262" width="176" height="12" rx="6" fill="#176938"/>
+  <rect x="126" y="280" width="180" height="6" rx="3" fill="#1b7a42"/>
+
+  <!-- Anchored yellow highlight on passage -->
+  <rect x="114" y="312" width="146" height="34" rx="9" fill="#ffe98a"/>
+  <rect x="126" y="323" width="120" height="12" rx="6" fill="#6b5614" opacity="0.78"/>
+
+  <!-- Bottom prose line -->
+  <rect x="118" y="366" width="136" height="14" rx="7" fill="#c4c9d0"/>
+
+  <!-- Floating margin comment card shadow -->
+  <rect x="278" y="306" width="158" height="118" rx="24" fill="#0d2922" opacity="0.26"/>
+
+  <!-- Floating margin comment card (warm amber-gold) -->
+  <path d="M280 342 L252 329 L280 318 Z" fill="#f7c83c"/>
+  <rect x="276" y="294" width="158" height="118" rx="24" fill="#ffd95a"/>
+  <path d="M300 294 H410 C423 294 434 305 434 318 V324 H276 V318 C276 305 287 294 300 294 Z" fill="#ffe894" opacity="0.65"/>
+  <rect x="276" y="294" width="158" height="118" rx="24" fill="none" stroke="#dfa615" stroke-width="4"/>
+
+  <!-- Comment lines inside margin card -->
+  <rect x="300" y="322" width="68" height="14" rx="7" fill="#694b00"/>
+  <rect x="300" y="348" width="110" height="13" rx="6.5" fill="#7a5906" opacity="0.84"/>
+  <rect x="300" y="372" width="84" height="13" rx="6.5" fill="#7a5906" opacity="0.66"/>
+</svg>

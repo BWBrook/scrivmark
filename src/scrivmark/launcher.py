@@ -4,6 +4,7 @@ launchers so scrivmark starts with zero bash."""
 
 from __future__ import annotations
 
+from importlib.resources import files as pkg_files
 import os
 import plistlib
 import shlex
@@ -205,6 +206,9 @@ def _install_desktop(kind: str, port: int) -> dict:
         vbs_path = vbs_dir / "launch-scrivmark.vbs"
         vbs_path.write_text(_wsl_vbs_script(distro, port, py), encoding="utf-8")
         win_vbs = f"{win_local}\\scrivmark\\launch-scrivmark.vbs"
+        ico_path = vbs_dir / "scrivmark.ico"
+        ico_path.write_bytes((pkg_files("scrivmark") / "static" / "icon.ico").read_bytes())
+        win_ico = f"{win_local}\\scrivmark\\scrivmark.ico"
 
         targets = []
         if desktop:
@@ -221,7 +225,7 @@ def _install_desktop(kind: str, port: int) -> dict:
                 "$s.TargetPath = 'wscript.exe'; "
                 f"$s.Arguments = '\"{win_vbs}\"'; "
                 "$s.Description = 'Open scrivmark manuscript review hub'; "
-                "$s.IconLocation = 'shell32.dll,70'; "
+                f"$s.IconLocation = '{win_ico},0'; "
                 "$s.Save()"
             )
             r = subprocess.run([str(ps), "-NoProfile", "-Command", script], capture_output=True, text=True)
@@ -229,18 +233,26 @@ def _install_desktop(kind: str, port: int) -> dict:
                 created.append(lnk)
             else:
                 errors.append((r.stderr or r.stdout).strip())
+        # Ask Windows Explorer to refresh shortcut icon caches cleanly
+        ie4 = Path("/mnt/c/Windows/System32/ie4uinit.exe")
+        if created and ie4.exists():
+            subprocess.run([str(ie4), "-show"], capture_output=True)
         return {"kind": "windows-wsl", "installed": bool(created), "script": str(vbs_path),
-                "shortcuts": created, **({"errors": errors} if errors else {})}
+                "icon": str(ico_path), "shortcuts": created, **({"errors": errors} if errors else {})}
 
     if kind == "macos":
         app = Path.home() / "Applications" / "Scrivmark.app"
         macos_dir = app / "Contents" / "MacOS"
+        res_dir = app / "Contents" / "Resources"
         macos_dir.mkdir(parents=True, exist_ok=True)
+        res_dir.mkdir(parents=True, exist_ok=True)
+        (res_dir / "Scrivmark.icns").write_bytes((pkg_files("scrivmark") / "static" / "icon.icns").read_bytes())
         plist = {
             "CFBundleName": "Scrivmark",
             "CFBundleDisplayName": "Scrivmark",
             "CFBundleIdentifier": LABEL,
             "CFBundleExecutable": "Scrivmark",
+            "CFBundleIconFile": "Scrivmark",
             "CFBundlePackageType": "APPL",
             "LSUIElement": True,
         }
@@ -252,17 +264,23 @@ def _install_desktop(kind: str, port: int) -> dict:
             f'open "http://localhost:{port}"\n'
         )
         exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        os.utime(app, None)
         return {"kind": "macos-app", "installed": True, "shortcuts": [str(app)]}
 
     if kind == "linux":
         apps = Path.home() / ".local" / "share" / "applications"
         apps.mkdir(parents=True, exist_ok=True)
+        icon_dir = Path.home() / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps"
+        icon_dir.mkdir(parents=True, exist_ok=True)
+        icon_path = icon_dir / "scrivmark.svg"
+        icon_path.write_bytes((pkg_files("scrivmark") / "static" / "icon.svg").read_bytes())
         entry = (
             "[Desktop Entry]\n"
             "Type=Application\n"
             "Name=Scrivmark\n"
             "Comment=Track changes and comments for Markdown, Quarto, and LaTeX manuscripts\n"
             f'Exec=sh -c "{shlex.quote(py)} -m scrivmark hub --ensure --port {port} && xdg-open http://localhost:{port}"\n'
+            "Icon=scrivmark\n"
             "Terminal=false\n"
             "Categories=Office;Education;Science;\n"
         )
@@ -272,7 +290,8 @@ def _install_desktop(kind: str, port: int) -> dict:
         for p in paths:
             p.write_text(entry)
             p.chmod(p.stat().st_mode | stat.S_IXUSR)
-        return {"kind": "freedesktop", "installed": True, "shortcuts": [str(p) for p in paths]}
+        return {"kind": "freedesktop", "installed": True, "icon": str(icon_path),
+                "shortcuts": [str(p) for p in paths]}
 
     return {"kind": kind, "installed": False}
 
@@ -281,10 +300,11 @@ def _uninstall_desktop(kind: str) -> dict:
     removed: list[str] = []
     if kind == "wsl":
         if local_app := _wsl_win_dir("LOCALAPPDATA"):
-            vbs = local_app[1] / "scrivmark" / "launch-scrivmark.vbs"
-            if vbs.exists():
-                vbs.unlink()
-                removed.append(str(vbs))
+            for fname in ("launch-scrivmark.vbs", "scrivmark.ico"):
+                p = local_app[1] / "scrivmark" / fname
+                if p.exists():
+                    p.unlink()
+                    removed.append(str(p))
         for folder in ("Desktop", "Programs"):
             if target := _wsl_win_special(folder):
                 lnk = target[1] / "Scrivmark.lnk"
@@ -298,7 +318,8 @@ def _uninstall_desktop(kind: str) -> dict:
             removed.append(str(app))
     elif kind == "linux":
         for p in (Path.home() / ".local" / "share" / "applications" / "scrivmark.desktop",
-                  Path.home() / "Desktop" / "scrivmark.desktop"):
+                  Path.home() / "Desktop" / "scrivmark.desktop",
+                  Path.home() / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "scrivmark.svg"):
             if p.exists():
                 p.unlink()
                 removed.append(str(p))
