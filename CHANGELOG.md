@@ -10,6 +10,56 @@ scrivmark skill --install
 then restart any running viewer. `scrivmark doctor` says when a newer release
 is out, and `scrivmark --version` shows which one you have.
 
+## 0.13.0 (4 December 2026)
+
+Zero-terminal browser workflow, MS Word "Review" parity, Compare Documents &
+offline-edit import, and a multi-manuscript Hub with desktop launchers.
+
+- **Multi-manuscript Hub & zero-bash launcher (`scrivmark hub`,
+  `scrivmark launcher install`).** A lightweight local background service
+  (`systemd --user` on WSL/Linux, `launchd` on macOS — 0% CPU when idle with
+  on-demand file watching, ~50 MB RSS) keeps the Hub ready in your browser,
+  paired with clickable shortcuts (Windows Desktop & Start Menu `.lnk`
+  handling OneDrive-redirected desktops, `~/Applications/Scrivmark.app` on
+  macOS, and `.desktop` entries on Linux) carrying a custom Scrivmark icon
+  (also served as the browser favicon). From the **Manuscripts** home screen
+  you can switch repositories (`⌂` / `m`), browse folders under `$HOME`, set
+  up `scrivmark.toml` on new repos with a file picker, edit your identity, or
+  open the practice tutorial with one click.
+- **Browser round-lifecycle manager (`r`) & live preflight modals.** Start a
+  round, request a review, switch rounds or persona (`Act as`), review live
+  preflight checks, edit the attribution statement, return a review (pushing
+  and opening/updating GitHub PRs), respond for sign-off, close & merge,
+  abandon (with recoverable tag), switch back to the author branch, or fetch
+  from origin — all directly in the browser with strict revision and turn
+  guards preserved.
+- **Compare Documents & "Scrivmark an offline edit" (`c`, `scrivmark compare`,
+  `scrivmark import`).** Preview a read-only redline between any two git
+  branches, tags, commits, or the working tree, or drag-and-drop
+  offline-edited `.md`/`.qmd`/`.tex`/`.bib` files (with automatic CRLF and
+  UTF-8 BOM normalization) to preview their redline and import them into a new
+  or current review round as live tracked changes.
+- **Word "Review" UX polish:**
+  - **Progressive & bulk Accept / Reject / Undo** in both Reviewing and Author
+    modes (with optional *Move to next* in the inline popover, fail-closed undo
+    for rejected live edits, and bulk actions in the banner, footer, and Items
+    drawer).
+  - **Four Markup views** in the toolbar dropdown: *All markup*, *Simple
+    markup* (clean prose + red left change bars + comments), *No markup*, and
+    *Original* (pre-round manuscript).
+  - **Display filters & section outline (`§` / `o`):** toggle resolved
+    comments and HTML/TeX source notes, and jump to any heading or file.
+  - **Editable unseen comment attribution** (`by` and optional `agent`) without
+    spurious `(edited)` noise, wider desktop layout, clear visual distinction
+    between warm-yellow live comments and lavender agent drafts, stale-draft
+    bulk handling (`Keep comment only` / `Drop all`), and continuous
+    highlights across citations, equations, and cross-references.
+- **Gemini / Antigravity parity & refreshed docs.** `scrivmark skill --install`
+  and `scrivmark doctor` now support `~/.gemini/config/skills/scrivmark`
+  alongside `~/.claude` and `~/.codex`; `README.md` and `TUTORIAL.md` were
+  overhauled around the browser-first workflow.
+- **Record format:** unchanged and backwards-compatible with 0.10–0.12 records.
+
 ## 0.12.0 (16 November 2026)
 
 - **You can delete your own comment.** A comment could be edited until the

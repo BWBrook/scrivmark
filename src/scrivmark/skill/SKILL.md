@@ -31,6 +31,16 @@ command you remember is refused. Each entry is a change that can break a habit,
 a script or a note in a project's own instructions, with what to do instead.
 Rounds already returned are never affected: their record is frozen.
 
+- **0.13.0.** New commands, nothing removed:
+  - `scrivmark compare OLD [NEW]` previews a read-only redline between two git
+    refs or a local offline-edited file (`--html`, `--json`).
+  - `scrivmark import FILE...` turns offline-edited `.md`/`.qmd`/`.tex` file(s)
+    into live tracked changes on a new (or `--into-current`) review round
+    (`--as`, `--branch`, `--dry-run`, `--json`).
+  - `scrivmark hub` and `scrivmark launcher install|status|uninstall` run and
+    manage the multi-manuscript browser Hub and desktop shortcuts.
+  - `scrivmark skill --install` and `scrivmark doctor` now also manage
+    `~/.gemini/config/skills/scrivmark` for Gemini (Antigravity).
 - **0.12.0.** New command, nothing removed: `scrivmark delete <t-… | m-…>`
   deletes your side's own comment or reply until the other side has seen it.
   If your notes say a kept comment can only be resolved, that is now true only
