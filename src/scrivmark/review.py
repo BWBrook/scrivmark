@@ -12,9 +12,9 @@ from difflib import unified_diff
 from itertools import groupby, islice
 from pathlib import Path
 
-from . import config, draftplan, gitutil, latex, record
+from . import config, draftplan, gitutil, latex, record, selection
 from .errors import Conflict, ScrivError, StaleRevision
-from .state import LOCAL, atomic_write, local_dir, read_json, revision, transaction
+from .state import LOCAL, atomic_write, local_dir, read_json, revision, revision_of, transaction
 from .textdiff import diff_units, projection
 
 BRANCH_PREFIX = "review/"
@@ -652,7 +652,8 @@ def live_changes(rv: Review) -> list[dict]:
     if rv.status != "open":
         return []
     base_ref = rv.rec["round"]["base"]
-    acc = {x["key"]: x for x in read_json(rv.root / rv.accepted_rel, []) if isinstance(x, dict) and x.get("key")}
+    acc = {x["key"]: x for x in read_json(rv.root / LOCAL / rv.id / "accepted_edits.json", [])
+           if isinstance(x, dict) and x.get("key")}
     out: list[dict] = []
     idx = 0
     for rel in rv.ms.files:
@@ -703,8 +704,8 @@ def live_changes(rv: Review) -> list[dict]:
                  can_reject=not conflict, can_undo=bool(hit))
         if conflict:
             c["conflict"] = conflict
-    for entry in reversed(read_json(rv.root / rv.reverted_rel, [])):
-        if not isinstance(entry, dict) or not entry.get("files"):
+    for entry in reversed(read_json(rv.root / LOCAL / rv.id / "reverted_edits.json", [])):
+        if not isinstance(entry, dict) or not entry.get("files") or not entry.get("meta"):
             continue
         valid = True
         for rel, info in entry["files"].items():
@@ -757,13 +758,14 @@ def _revert_live_file(rv: Review, cur: str, items: list[dict]) -> str:
 
 
 def _record_revert(rv: Review, writes: dict, files: dict[str, tuple[str, str]],
-                   meta: dict | None = None) -> str:
+                   meta: dict | None = None, *, source_context: dict | None = None) -> str:
     """Save a fail-closed undo snapshot for reverted live edit(s) in open mode."""
     uid = record.new_id("u")
     stack = read_json(rv.root / rv.reverted_rel, [])
     stack.append({
         "id": uid, "at": record.now(),
         **({"meta": meta} if meta else {}),
+        **({"source_context": source_context} if source_context else {}),
         "files": {
             rel: {"after_hash": hashlib.sha256(after.encode()).hexdigest(), "prev_text": before}
             for rel, (before, after) in files.items()
@@ -853,12 +855,22 @@ def undo_live(rv: Review, target_id: str, expect: str | None = None) -> dict:
             hit = next((x for x in stack if x.get("id") == target_id), None)
             if hit is None:
                 raise ScrivError("That revert can no longer be undone.")
+            context = hit.get("source_context")
+            if context and (context != edit_context(rv) or gitutil.current_branch(rv.root) != BRANCH_PREFIX + rv.id):
+                raise StaleRevision("This wording was saved in another review context.")
             for rel, info in hit["files"].items():
-                cur = rv.text(rel)
-                if cur is None or hashlib.sha256(cur.encode()).hexdigest() != info["after_hash"]:
+                if context:
+                    if rel not in rv.ms.sources:
+                        raise Conflict(f"{rel} is no longer a manuscript file.")
+                    path = rv.root / rel
+                    contents = path.read_bytes() if path.is_file() else None
+                else:
+                    cur = rv.text(rel)
+                    contents = cur.encode() if cur is not None else None
+                if contents is None or hashlib.sha256(contents).hexdigest() != info["after_hash"]:
                     raise Conflict(f"{rel} changed since that revert, so it cannot be undone automatically.")
             for rel, info in hit["files"].items():
-                writes[rel] = info["prev_text"]
+                writes[rel] = info["prev_text"].encode() if context else info["prev_text"]
             writes[rv.reverted_rel] = json.dumps([x for x in stack if x.get("id") != target_id], indent=2, ensure_ascii=False)
             return {"undone": target_id}
         cs = live_changes(rv)
@@ -1768,6 +1780,59 @@ def archive_asks(rv: Review) -> int:
 def edit_context(rv: Review) -> dict:
     return {"project": str(rv.root.resolve()), "round": rv.id, "phase": rv.status, "person": me(rv.root),
             "turn": len(handovers(rv.rec)), "base": rv.rec["round"]["base"]}
+
+
+def _wording_target(rv: Review, body: dict) -> tuple[dict, str, int, str]:
+    rel = body.get("file")
+    if rel not in rv.ms.sources:
+        raise ScrivError(f"{rel} is not a manuscript file.")
+    config.inside(rv.root, rel)
+    raw = (rv.root / rel).read_bytes()
+    original = raw.decode()
+    lines = original.splitlines(keepends=True)
+    match = re.fullmatch(r"(\d+)-(\d+)", body.get("lines", ""))
+    if not match or not (1 <= (first := int(match[1])) <= (last := int(match[2])) <= len(lines)):
+        raise StaleRevision("Select the passage again on the updated page.")
+    offset = sum(map(len, lines[:first - 1]))
+    block = "".join(lines[first - 1:last]).replace("\r\n", "\n").replace("\r", "\n")
+    if rel not in rv.ms.files and not latex.is_tex(rel):
+        body = {**body, "blocked": "generated"}
+    tex = latex.macro_text(original) if latex.is_tex(rel) else False
+    target = selection.wording(block, body, tex)
+    target.update(file=rel, lines=body["lines"], file_rev=revision_of({rel: raw}), context=edit_context(rv))
+    return target, original, offset, block
+
+
+def wording_preview(rv: Review, body: dict) -> dict:
+    if rv.status != "open":
+        raise ScrivError("Suggest wording is available during open review.")
+    require_turn(rv)
+    return _wording_target(rv, body)[0]
+
+
+def suggest(rv: Review, body: dict) -> dict:
+    if not body.get("rev") or not body.get("key"):
+        raise StaleRevision("Select the passage again on the updated page.")
+    with _locked(rv, body["rev"], OPEN) as writes:
+        target, original, offset, block = _wording_target(rv, body)
+        if body.get("target") != target or gitutil.current_branch(rv.root) != BRANCH_PREFIX + rv.id:
+            raise StaleRevision("The file, selection or review context changed. Select the passage again.")
+        if not target["allowed"]:
+            raise ScrivError(target["reason"])
+        rel, proposal = target["file"], body.get("proposal")
+        start, end = target["range"]
+        selection.check_wording(block, start, end, proposal, latex.is_tex(rel))
+        # Source offsets count normalized newlines. Preserve every byte
+        # outside the selected range, even for mixed line endings.
+        lines = original[offset:].splitlines(keepends=True)
+        def raw_index(n):
+            count = block.count("\n", 0, n)
+            return offset + n + sum(line.endswith("\r\n") for line in lines[:count])
+        changed = original[:raw_index(start)] + proposal + original[raw_index(end):]
+        writes[rel] = changed.encode()
+        uid = _record_revert(rv, writes, {rel: (original, changed)}, source_context=target["context"])
+    return {"undo_id": uid, "rev": rv.after, "file": rel,
+            "line": int(target["lines"].split("-")[0]) + block.count("\n", 0, start)}
 
 
 def replace_lines(rv: Review, rel: str, first: int, last: int, new_text: str, file_rev: str | None = None,

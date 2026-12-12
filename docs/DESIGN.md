@@ -17,6 +17,15 @@ control. A source editor also checks the file bytes, project, base commit,
 turn, phase and identity. A discussion may refer to a wider block than the
 rendered selection. Applying wording requires exact, balanced boundaries.
 
+A phrase edit uses source coordinates from both sides of the selection.
+Under lock, verify the same rendering context, range and bytes, compare
+block structure, then splice just those bytes. Undo checks the post-image.
+Private reading positions store fingerprints of the passage, its neighbours
+and the section, plus a scroll offset. Seen marks also bind the comparison
+and discussion. A flag refers to the original turn. Reading history and
+unsent work have separate local keys, scoped to the project, round and
+acting reader. These are browser preferences, never shared resolutions.
+
 A live edit's identity uses its base location, proposed wording and move
 destination where applicable. Its ordinal is for display. Keeping one is
 local to the reviewer. Return freezes a fresh catalogue for the author. A

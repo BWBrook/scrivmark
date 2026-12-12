@@ -7,10 +7,13 @@ The selection is then found by its start and end in that plain text. A
 selection that cannot be placed exactly falls back to the whole block.
 """
 
+import json
 import re
 import string
 
 from . import latex
+from .blocks import pandoc_blocks
+from .errors import ScrivError
 from .textdiff import pairs, tokens
 
 GENERATED = {"fnref", "cite", "ref", "math"}
@@ -120,7 +123,8 @@ def _before_score(plain: str, i: int, before: str) -> int:
     return n
 
 
-def map_selection(src: str, text: str, before: str = "", tex: bool | dict[str, str] = False) -> tuple[int, int] | None:
+def map_selection(src: str, text: str, before: str = "", tex: bool | dict[str, str] = False,
+                  *, after: str | None = None) -> tuple[int, int] | None:
     """Offsets within `src` of the rendered selection, or None when it cannot
     be placed exactly (the caller then anchors to the whole block). For LaTeX,
     `tex` is True or the document's macro_text().
@@ -134,7 +138,12 @@ def map_selection(src: str, text: str, before: str = "", tex: bool | dict[str, s
     if not sel:
         return None
     hits = [m.start() for m in re.finditer(f"(?={re.escape(sel)})", plain)]  # overlapping occurrences too
-    if len(hits) > 1 and before:
+    if after is not None:
+        # A direct edit supplies both complete sides. A nearest match can
+        # anchor a discussion but must never choose which words to overwrite.
+        prefix, suffix = _norm(before), _norm(after)
+        hits = [i for i in hits if _norm(plain[:i]) == prefix and _norm(plain[i + len(sel):]) == suffix]
+    elif len(hits) > 1 and before:
         ranked = sorted(hits, key=lambda i: _before_score(plain, i, before), reverse=True)
         if _before_score(plain, ranked[0], before) > _before_score(plain, ranked[1], before):
             hits = ranked[:1]
@@ -154,3 +163,50 @@ def details(src: str, text: str, hit: tuple[int, int] | None, tex: bool | dict[s
         confidence = "unbalanced" if crosses or _norm(plain) != _norm(text) else "exact"
     return {"rendered": text, "confidence": confidence,
             "replaceable": confidence == "exact" and PLACEHOLDER not in text}
+
+
+def wording(src: str, body: dict, tex: bool | dict[str, str]) -> dict:
+    text, before = body.get("text", ""), body.get("before", "")
+    after = body.get("after")
+    hit = map_selection(src, text, before, tex, after=after) if isinstance(after, str) else None
+    reason = {
+        "multiple": "The selection spans several blocks. Edit the first block in source.",
+        "generated": "Maths, citations and generated text need a source edit.",
+        "markup": "Links, code and deleted text need a source edit.",
+    }.get(body.get("blocked"))
+    if not reason:
+        if not hit or _norm(body.get("rendered", "")) != _norm(text):
+            reason = "The selected words cannot be located exactly in this block."
+        elif PLACEHOLDER in text:
+            reason = "Maths, citations and generated text need a source edit."
+        elif not details(src, text, hit, tex)["replaceable"] or _norm(src[slice(*hit)]) != _norm(text):
+            reason = "The selection crosses formatting or an unmatched delimiter."
+        elif any(t.kind not in ("word", "space", "punct") and t.start < hit[1] and hit[0] < t.start + len(t.text)
+                 for t in tokens(src, tex=tex is not False)):
+            reason = "Links, code and generated text need a source edit."
+    hint = hit or (0, len(src.rstrip("\n")))
+    return {"allowed": not reason, "reason": reason, "range": list(hint), "exact": src[slice(*hint)]}
+
+
+def _structure(value):
+    if isinstance(value, list):
+        return [_structure(x) for x in value if not (isinstance(x, dict) and
+                x.get("t") in ("Str", "Space", "SoftBreak"))]
+    if isinstance(value, dict):
+        return {k: _structure(v) for k, v in value.items()}
+    return value
+
+
+def check_wording(src: str, start: int, end: int, proposal: str, tex: bool) -> None:
+    """Even plain words can turn a paragraph into a list or a code block."""
+    if not isinstance(proposal, str) or not proposal.strip() or _norm(proposal) == _norm(src[start:end]):
+        raise ScrivError("Enter different wording for the selected text.")
+    if re.search(r"[\x00-\x1f\x7f\u2028\u2029\\{}$*_\x60\[\]<>#|~^@]", proposal) or (tex and re.search("[%&]", proposal)):
+        raise ScrivError("Line breaks or markup need a source edit.")
+    changed = src[:start] + proposal + src[end:]
+    try:
+        before, after = (_structure(json.loads(pandoc_blocks(part, tex))) for part in (src, changed))
+    except RuntimeError:
+        raise ScrivError("The block structure could not be verified. Edit the source instead.") from None
+    if not before or before != after:
+        raise ScrivError("This wording changes the structure of the block. Edit the source instead.")

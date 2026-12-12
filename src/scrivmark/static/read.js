@@ -7,8 +7,8 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const doc = $("#doc"), follow = $("#follow");
 const projectBase = location.pathname.replace(/\/read$/, "");
-const link = new BroadcastChannel("scrivmark-follow:" + projectBase);
-let key = null, busyTimer = null;
+let link, key = null, busyTimer = null, scope;
+try { link = new BroadcastChannel("scrivmark-follow:" + projectBase); } catch { /* private browsing */ }
 
 try { follow.checked = localStorage.getItem("scrivmark-follow") !== "off"; } catch { /* storage may be blocked */ }
 follow.addEventListener("change", () => {
@@ -32,10 +32,6 @@ function blockAt(file, line) {
     || all.filter(b => spans(b)[0] <= line).pop() || null;
 }
 
-function topBlock() {
-  return $$(".scrv-b", doc).find(x => x.getBoundingClientRect().bottom > 60) || null;
-}
-
 async function load() {
   busy(true);
   let st;
@@ -51,21 +47,21 @@ async function load() {
   }
   busy(false);
   if (st.key === key) return;
-  const b = topBlock();
-  const keep = b ? { file: b.dataset.file, line: spans(b)[0], top: b.getBoundingClientRect().top } : null;
+  ScrivmarkReading.flush();
+  const fresh = scope !== st.reading_scope;
+  const keep = !fresh && ScrivmarkReading.capture();
+  scope = st.reading_scope;
   key = st.key;
   $("#roundid").textContent = st.round ? `round ${st.round}` : "";
   doc.innerHTML = st.html;
   for (const img of $$("img", doc)) img.loading = "lazy";
-  if (keep) {
-    const again = blockAt(keep.file, keep.line);
-    if (again) scrollBy(0, again.getBoundingClientRect().top - keep.top);
-  }
+  if (fresh) ScrivmarkReading.mount(scope, () => true);
+  else if (keep) ScrivmarkReading.restore(keep, true);
 }
 
-link.onmessage = e => {
+if (link) link.onmessage = e => {
   const m = e.data;
-  if (!m || m.from !== "review" || !follow.checked) return;
+  if (!m || m.scope !== scope || m.from !== "review" || !follow.checked) return;
   const b = blockAt(m.file, m.line);
   if (!b) return;
   if (m.kind === "scroll") scrollBy(0, b.getBoundingClientRect().top - m.top);
@@ -80,7 +76,7 @@ doc.addEventListener("click", e => {
   if (e.target.closest("a")) return;
   const b = e.target.closest(".scrv-b");
   if (!b || !b.dataset.file) return;
-  link.postMessage({ from: "read", kind: "go", file: b.dataset.file, line: spans(b)[0] });
+  link?.postMessage({ scope, from: "read", kind: "go", file: b.dataset.file, line: spans(b)[0] });
 });
 
 const es = new EventSource(projectBase + "/api/events");

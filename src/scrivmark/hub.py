@@ -161,11 +161,16 @@ def _attention(p: Path, rec: dict, checked_out: bool) -> dict:
     turn = (rnd.get(role) or {}).get("name") if role else None
     news = review.news(rv)
     threads = [t["id"] for t in rec["threads"] if t["status"] == "open"]
-    if checked_out and rv.status == "open":
-        pending = [c["key"] for c in review.live_changes(rv) if c["state"] == "pending"]
+    conflict = checked_out and bool(gitutil.git(p, "ls-files", "--unmerged", "-z"))
+    if checked_out and rv.status == "open" and not conflict:
+        changes = review.live_changes(rv)
+        pending = [c["key"] for c in changes if c["state"] == "pending"]
+        conflict = any(c.get("conflict") for c in changes)
     elif rv.status == "returned":
-        pending = ([c["id"] for c in review.changes(rv) if c["state"] == "pending"] if checked_out else
+        changes = review.changes(rv) if checked_out and not conflict else []
+        pending = ([c["id"] for c in changes if c["state"] == "pending"] if changes else
                    [c["id"] for c in rec["changes"] if not c["decision"]])
+        conflict = conflict or any(c.get("conflict") for c in changes)
     else:
         pending = []
     new = [c["change"] for c in news["contested"]] + [m["thread"] for m in news["messages"]]
@@ -174,9 +179,39 @@ def _attention(p: Path, rec: dict, checked_out: bool) -> dict:
     actions = [d["id"] for d in drafts] + pending + threads
     targets = [] if waiting else list(dict.fromkeys(actions + new))
     remote = gitutil.has_remote(p)
+    receipt = read_json(p / ".scrivmark" / rv.id / "transition.json", {})
+    interrupted = receipt.get("step") if checked_out and isinstance(receipt, dict) else None
+    if interrupted not in ("close", "return", "respond"):
+        interrupted = None
+    intent = checked_out and (p / ".scrivmark" / "_" / "intent.json").exists()
+    open_reply = rv.status == "responded" and checked_out
+    jump = None
+    if not checked_out:
+        action = "Open round"
+    elif intent:
+        action, jump = "Check pending save", "recover"
+    elif interrupted:
+        action, jump = "Check interrupted " + interrupted, "retry-" + interrupted
+    elif conflict:
+        action, jump = "Review conflict", "conflict"
+    elif waiting:
+        action, jump = "Check for updates" if remote else "View round", "round"
+    elif drafts:
+        action, jump = "Review drafts", "drafts"
+    elif pending:
+        action = "Review edits" if rv.status == "open" else "Decide changes"
+    elif threads:
+        action = "Review threads"
+    elif rv.status == "responded":
+        action, jump = "Review response", "exchange"
+    elif rv.status == "returned":
+        action, jump = "Review handover", "exchange"
+    else:
+        action, jump = "Return review", "return"
     return {
         "id": rv.id, "status": rv.status, "role": role, "holder": turn or role,
-        "mine": bool(role and me and not waiting and (not turn or me == turn)), "checked_out": checked_out,
+        "mine": bool(interrupted or (role and me and not waiting and (not turn or me == turn))),
+        "checked_out": checked_out,
         "author_branch": rnd.get("author_branch"), "reviewer": rnd["reviewer"]["name"],
         "pending": len(pending) if checked_out or rv.status != "open" else None,
         "threads": len(threads), "drafts": len(drafts),
@@ -184,11 +219,8 @@ def _attention(p: Path, rec: dict, checked_out: bool) -> dict:
         "comments": sum(m["new_thread"] for m in news["messages"]),
         "decisions": len(news["decisions"]), "contested": len(news["contested"]),
         "resolved": len(news["resolved"]), "targets": targets,
-        "action": ("Open round" if not checked_out else
-                   ("Check for updates" if remote else "View round") if waiting else
-                   "Review drafts" if drafts else "Review edits" if pending and rv.status == "open" else
-                   "Decide changes" if pending else "Review threads" if threads else
-                   {"open": "Return review", "returned": "Review handover", "responded": "Sign off"}.get(rv.status, "Read")),
+        "action": action, "jump": jump, "response": open_reply, "interrupted": interrupted,
+        "conflict": conflict, "turn": len(review.handovers(rec)),
         "freshness": "Local copy · remote not checked" if remote else "Local only",
     }
 
@@ -214,6 +246,17 @@ def _inbox(p: Path, branch: str | None) -> list[dict]:
             rec = record.validate(json.loads(text))
         if rec["round"]["status"] != "closed" and rec["round"]["id"] == rid:
             found[rid] = _attention(p, rec, checked_out)
+    # A failed target push can leave the checkout on the author's branch.
+    # A receipt is a reason to inspect, not proof that a retry is safe.
+    for path in (p / ".scrivmark").glob("*/transition.json"):
+        rid = path.parent.name
+        if rid in found or not (p / record.REVIEWS / f"{rid}.json").is_file():
+            continue
+        if read_json(path, {}).get("step") != "close":
+            continue
+        rec = record.load(p, rid)
+        if rec["round"]["status"] == "closed":
+            found[rid] = _attention(p, rec, branch in (rec["round"]["author_branch"], review.BRANCH_PREFIX + rid))
     return list(found.values())
 
 

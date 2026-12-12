@@ -11,6 +11,99 @@ const Exchange = (() => {
     data.to.turn === data.turns && data.from.turn === data.turns - 1 && openedAt === S.st.rev;
   const foldedOutcome = c => c.decision === "accepted" && ["exact","unchanged_passage"].includes(c.outcome);
 
+  // Local reading progress is keyed by actor, project and round. The handover
+  // and item fingerprint are checked again before any previous Seen is shown.
+  let progress = null;
+  function readingProgress(st, current) {
+    const {get, set, fingerprint} = ScrivmarkReading;
+    const family = st.reading_scope.split(":")[0];
+    const key = "scrivmark-checks:" + family, lastKey = "scrivmark-current:" + family;
+    const scope = fingerprint(family + current.key + "/" + current.from.turn + "/" + current.to.turn);
+    const turn = current.to.turn, since = current.from.turn;
+    const load = () => {
+      const saved = get(key);
+      return saved?.marks && Array.isArray(saved.marks) ? saved : {marks:[]};
+    };
+    const evidence = new Map(current.files.map(f => [f.file,f]));
+    const notes = new Map([...current.decisions,...current.threads].map(d => [d.id,d]));
+    const latest = current.turns === current.to.turn;
+    const liveNotes = new Map([...st.changes,...st.threads].map(d =>
+      [d.id, [d.state,d.because,d.status,d.messages,d.links,d.contested]]));
+    const hashes = new Map();
+    const recent = new Map(), earlier = new Map();
+    function index(saved) {
+      recent.clear(); earlier.clear();
+      for (const mark of saved.marks) {
+        if (mark.scope === scope) recent.set(mark.id,mark);
+        if (mark.seen && !earlier.has(mark.label)) earlier.set(mark.label,mark);
+      }
+    }
+    index(load());
+    function identity(item) {
+      if (hashes.has(item.id)) return hashes.get(item.id);
+      const related = [...item.decisions, ...item.threads];
+      const label = item.kind === "answer" ? item.answer.id :
+        item.kind === "file" ? ["file",item.file] :
+        related.length ? related : [item.file, item.prefix, item.suffix];
+      const info = {id:item.id, label:fingerprint(JSON.stringify(label)),
+        stamp:fingerprint(JSON.stringify([item,related.map(id => notes.get(id)),
+          item.kind === "file" ? evidence.get(item.file) : null,
+          latest ? related.map(id => liveNotes.get(id)) : null]))};
+      hashes.set(item.id, info);
+      return info;
+    }
+    function state(item) {
+      const info = identity(item);
+      const mark = recent.get(item.id), prior = earlier.get(info.label);
+      return {seen:!!mark?.seen && mark.stamp === info.stamp, flag:!!mark?.flag,
+        changed:prior && prior.turn <= turn && prior.stamp !== info.stamp};
+    }
+    function remember(item, field) {
+      if (!item) return;
+      set(lastKey,{id:item.id, scope, all});
+      if (!field) return;
+      const data = load(), info = identity(item);
+      index(data);
+      const matching = x => x.id === item.id && x.scope === scope;
+      const flags = state(item);
+      const mark = {...info, scope, turn, since, seen:flags.seen, flag:flags.flag};
+      if (field) mark[field] = !mark[field];
+      data.marks = data.marks.filter(x => !matching(x));
+      if (mark.seen || mark.flag) data.marks.unshift(mark);
+      data.marks = data.marks.filter(x => x.flag).slice(0,1000)
+        .concat(data.marks.filter(x => !x.flag).slice(0,2000));
+      index(data);
+      set(key, data);
+    }
+    function resume() {
+      const last = get(lastKey);
+      return last?.scope === scope ? last : null;
+    }
+    function actions(item) {
+      const flags = state(item);
+      const action = (field, label) => el("button", {class:"ex-" + field,
+        "aria-pressed":String(flags[field]), onclick:() => {
+          remember(item,field); drawPanel(); body.querySelector(".ex-" + field)?.focus({preventScroll:true});
+        }}, label);
+      return el("div", {class:"ex-tools ex-progress"},
+        action("seen",flags.seen ? "Seen" : "Mark seen"),
+        action("flag",flags.flag ? "Remove flag" : "Flag for later"),
+        el("span",{class:"muted small"}, !flags.seen && flags.changed ?
+          "Changed since you read it. Check the wording, discussion and evidence." : ScrivmarkReading.blocked ? "Storage blocked · kept only in this tab" : "Private to this browser"));
+    }
+    function list() {
+      const flags = load().marks.filter(x => x.flag);
+      if (!flags.length) return null;
+      return el("details",{class:"ex-fold"}, el("summary",{}, "Flagged for later (" + flags.length + ")"),
+        ...flags.map((f,i) => {
+          const j = rows.findIndex(x => x.id === f.id);
+          const label = j >= 0 ? locationOf(rows[j]) : version(f.turn) + " · flag " + (i+1);
+          return el("button",{onclick:() => open(S.st,f.turn,f.since,f.id)}, label);
+        }));
+    }
+    return {state, remember, actions, list, resume};
+  }
+
   function prepare() {
     const rank = new Map(data.order.map((f, i) => [f,i]));
     const linked = new Set(data.items.flatMap(x => [...x.decisions, ...x.threads]));
@@ -180,9 +273,10 @@ const Exchange = (() => {
       c.answers ? count(c.answers, "answer") : null].filter(Boolean).join(" · ");
   }
 
-  async function open(st, turn = null, since = null, index = 0) {
+  async function open(st, turn = null, since = null, index = null) {
     if (st !== S.st || S.editing || historical()) return notice("Finish editing and return to live review first.", 5000);
     const my = ++ticket;
+    data = null;
     title.textContent = label(st);
     body.replaceChildren(el("p", { class: "ex-pad" }, "Comparing saved versions…"));
     if (!box.open) box.showModal();
@@ -195,9 +289,14 @@ const Exchange = (() => {
       if (st !== S.st) throw new Error("The round changed. Open the response again.");
       data = result;
       openedAt = st.rev;
-      all = false; prepare();
+      progress = st.mode !== "closed" && !$("#preflightbox").open ? readingProgress(st,result) : null;
+      const resume = index == null && turn == null && progress?.resume();
+      all = !!resume?.all; prepare();
       query = new URLSearchParams({ round: result.round, turn: result.to.turn, since: result.from.turn });
-      selected = index < changes().length ? index : 0; clean = false;
+      const goal = resume?.id || (typeof index === "string" ? index : null);
+      if (goal && !rows.some(x => x.id === goal)) { all = true; prepare(); }
+      selected = goal ? Math.max(0,rows.findIndex(x => x.id === goal)) : index != null && index < rows.length ? index : 0;
+      clean = false;
       drawPanel();
     } catch (e) {
       if (my === ticket) body.replaceChildren(el("p", { class: "ex-pad dlg-warn", role: "alert" }, e.message));
@@ -206,6 +305,7 @@ const Exchange = (() => {
 
   async function preview(qs, pf, option) {
     const my = ++ticket;
+    data = null;
     title.textContent = option.label;
     body.replaceChildren(el("p", {class:"ex-pad"}, "Checking the proposed files…"));
     box.showModal();
@@ -216,7 +316,7 @@ const Exchange = (() => {
       const result = await api("/api/preflight?" + q, undefined, "Preparing preview…");
       if (my !== ticket || !box.open) return;
       data = result;
-      query = q;
+      query = q; progress = null;
       all = false; clean = false; selected = 0; prepare();
       drawPanel();
       if (result.scope === "reconcile") {
@@ -297,11 +397,14 @@ const Exchange = (() => {
     const nav = el("nav", { class:"ex-list", "aria-label":"Changed passages and files" });
     list.forEach((item,i) => {
       const change = item.label || (item.kind === "file" ? item.file : short(item.before,42) + " → " + short(item.after,42));
+      const read = progress?.state(item);
       const tag = item.restoration ? "Restored" : item.kind === "discussion" ? "Discussion" : item.kind === "decision"
         ? "Proposal" : item.kind === "answer" ? "Answer" : item.threads.length ? "With discussion" : "";
       nav.append(el("button", { "data-index":i, "aria-current":String(selected === i),
-        onclick: () => choose(i) }, el("span", {class:"muted small"}, locationOf(item)), change, tag ? el("span",{class:"muted small"},tag) : null));
+        onclick: () => choose(i) }, el("span", {class:"muted small"}, locationOf(item) + (read?.flag ? " · Flagged" : "") + (read?.seen ? " · Seen" : "")), change, tag ? el("span",{class:"muted small"},tag) : null));
     });
+    const flags = progress?.list();
+    if (flags) nav.prepend(flags);
     const fold = foldSummary();
     if (fold) nav.append(fold);
     const detail = el("section", {class:"ex-detail", "aria-label":"Selected change"});
@@ -337,6 +440,10 @@ const Exchange = (() => {
       el("span", {"aria-live":"polite"}, (selected+1) + " of " + changes().length + " · " + locationOf(item)),
       changes().length > 1 ? next : null);
     detail.replaceChildren(line);
+    if (progress) {
+      progress.remember(item);
+      detail.append(progress.actions(item));
+    }
     if (focus?.textContent === "Next") next.focus();
     if (focus?.textContent === "Previous") previous.focus();
     if (item.kind === "file") {
@@ -394,6 +501,6 @@ const Exchange = (() => {
     if (e.target.closest("textarea,input,select") || e.ctrlKey || e.altKey || e.metaKey) return;
     if (e.key === "j" || e.key === "k") { e.preventDefault(); choose(selected + (e.key === "j" ? 1 : -1)); }
   });
-  box.addEventListener("close", () => { ticket++; data = null; body.replaceChildren(); });
+  box.addEventListener("close", () => { ticket++; data = null; progress = null; body.replaceChildren(); });
   return { button, open, preview, summary, close: () => { if (box.open) box.close(); } };
 })();

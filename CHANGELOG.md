@@ -12,6 +12,11 @@ is out, and `scrivmark --version` shows which one you have.
 
 ## Unreleased
 
+- Suggest a phrase in place with byte-preserving undo. Use the source editor
+  for ambiguous or structured selections. Resume reading a moved passage or
+  the last response item, keep private flags and seen marks and open a
+  sign-off response from the Hub. Separate unsent work by acting identity.
+
 - Preview the outgoing reply and the target branch separately. New author
   work requires explicit integration and a fresh review. Preserve the closing
   source commit, distinguish local from confirmed merges, and prepare a

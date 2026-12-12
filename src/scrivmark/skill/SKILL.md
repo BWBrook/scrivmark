@@ -49,6 +49,9 @@ Rounds already returned are never affected: their record is frozen.
     `exchange --all` includes routine acceptances in the text report.
     A question is a comment or reply. Contesting reopens a decision and can
     restore rejected text. Only contest an intended decision.
+  - A reader can select a phrase and use **Suggest wording** in open review.
+    That is a live tracked edit. **Mark seen** and **Flag for later** stay in
+    their browser. Neither is a decision, instruction or shared comment.
   - Preview `return`, `respond`, `integrate`, `close` and `abandon` with `--dry-run --json`.
     Compare the proposed `comparisons.outgoing` with `comparisons.candidate`
     and inspect answered Asks, including dismissed ones. If `needs_integration`,

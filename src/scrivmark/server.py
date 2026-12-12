@@ -154,19 +154,31 @@ class Viewer:
         paths = [config.CONFIG, *ms.sources, *([ms.csl] if ms.csl else [])]
         return f"{revision(self.root, paths)}:{self.figure_generation}"
 
+    def reading_scope(self, rv: review.Review | None) -> str:
+        context = review.edit_context(rv) if rv else {
+            "project": str(self.root.resolve()), "person": review.me(self.root),
+            "branch": gitutil.current_branch(self.root),
+        }
+        def key(data):
+            return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:32]
+        family = {k:v for k,v in context.items() if k not in ("turn", "phase")}
+        return key(family) + ":" + key(context)
+
     def _clean(self) -> dict:
         if self.root is None:
             return {"key": "home", "html": "", "title": "scrivmark", "round": None}
         ms = config.load(self.root)
-        key = f"clean:{self.root}:{gitutil.current_branch(self.root)}:{self._render_key(ms)}"
+        rv = self.current()
+        scope = self.reading_scope(rv)
+        key = f"clean:{scope}:{self._render_key(ms)}"
         if self.clean_cache and self.clean_cache[0] == key:
             return self.clean_cache[1]
         try:
             html, _ = render.render(self.root, ms)
         except RuntimeError as e:
             html = f"<pre class='scrv-error'>{_esc(str(e))}</pre>"
-        rv = self.current()
-        data = {"key": key, "html": html, "title": ms.title, "round": rv.id if rv else None}
+        data = {"key": key, "html": html, "title": ms.title, "round": rv.id if rv else None,
+                "reading_scope": scope}
         self.clean_cache = (key, data)
         return data
 
@@ -273,7 +285,7 @@ class Viewer:
         data = {
             "key": key, "mode": mode, "hub": self.hub_mode,
             "project": {"path": str(self.root), "name": self.root.name, "title": ms.title or self.root.name, "initialized": True},
-            "branch": branch, "html": html,
+            "branch": branch, "html": html, "reading_scope": self.reading_scope(rv),
             "warnings": [w for w in warnings.splitlines() if w.strip()], "coverage": coverage,
             "round": rv.rec["round"] if rv else None,
             "rev": rev,
@@ -535,6 +547,7 @@ def _routes(viewer: Viewer) -> Starlette:
             "exchange.js": "text/javascript; charset=utf-8",
             "app.css": "text/css; charset=utf-8",
             "read.js": "text/javascript; charset=utf-8",
+            "reading.js": "text/javascript; charset=utf-8",
             "icon.svg": "image/svg+xml",
             "icon.ico": "image/x-icon",
         }
@@ -1098,6 +1111,18 @@ def _routes(viewer: Viewer) -> Starlette:
         atomic_write(sel_path, json.dumps(sel, indent=2, ensure_ascii=False))
         return JSONResponse(sel)
 
+    def wording(request: Request, b: dict):
+        rv = viewer.need()
+        if not b.get("key") or not b.get("rev") or b["rev"] != rv.rev():
+            raise StaleRevision("Select the passage again on the updated page.")
+        viewer.check_render(b)
+        return JSONResponse(review.wording_preview(rv, b))
+
+    def suggest(request: Request, b: dict):
+        rv = viewer.need()
+        viewer.check_render(b)
+        return JSONResponse(review.suggest(rv, b))
+
     def ask(request: Request, b: dict):
         rv = viewer.need()
         viewer.check_render(b)
@@ -1187,6 +1212,8 @@ def _routes(viewer: Viewer) -> Starlette:
         Route("/api/draft", guard(triage, True), methods=["POST"]),
         Route("/api/undo", guard(undo, True), methods=["POST"]),
         Route("/api/selection", guard(selection, True), methods=["POST"]),
+        Route("/api/wording", guard(wording), methods=["POST"]),
+        Route("/api/suggest", guard(suggest, True), methods=["POST"]),
         Route("/api/ask", guard(ask, True), methods=["POST"]),
         Route("/api/ask/update", guard(ask_update, True), methods=["POST"]),
         Route("/api/hub-identity", hub_identity),

@@ -211,3 +211,29 @@ def test_inbox_shows_live_kept_and_frozen_decisions_and_reports_the_turn(repo, m
     returned = inbox()
     assert returned["mine"] and returned["role"] == "author" and returned["pending"] == 1
     assert returned["comments"] == 1 and "c1" in returned["targets"]
+
+
+def test_inbox_prioritises_pending_work_and_preserves_signoff_shortcut(repo, monkeypatch):
+    from conftest import edit, git
+    from test_exchange import hand_back, respond, cli
+
+    rv = rounds.start(repo)
+    edit(repo, "120 burrows", "132 burrows")
+    cli("comment", "paper.md", "--quote", "132 burrows", "--body", "Please check.")
+    hand_back(monkeypatch, rv.id)
+    inbox = lambda: hub.summarize_repo(repo, set())["inbox"][0]
+    assert inbox()["action"] == "Decide changes"
+    cli("accept", "--all")
+    respond(monkeypatch)
+    before = git(repo, "status", "--porcelain", "--branch")
+    current = inbox()
+    assert current["action"] == "Review threads" and current["response"]
+    path = repo / ".scrivmark" / rv.id / "transition.json"
+    path.write_text('{"step": "close"}')
+    assert inbox()["jump"] == "retry-close" and inbox()["response"]
+    assert git(repo, "status", "--porcelain", "--branch") == before
+    assert path.read_text() == '{"step": "close"}'
+    path.unlink()
+    git(repo, "checkout", "-q", "main")
+    assert inbox()["action"] == "Open round" and not inbox()["response"]
+    assert git(repo, "branch", "--show-current").strip() == "main"

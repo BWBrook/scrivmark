@@ -92,7 +92,8 @@ function notice(msg, ms, action) {
 let workTimer = null;
 const touched = new Set();
 
-function workKey() { return S.st && S.st.round ? `scrivmark-work:${S.st.project.path}:${S.st.round.id}` : null; }
+const readerFamily = st => st?.reading_scope?.split(":")[0];
+function workKey() { return S.st?.round ? "scrivmark-work:" + readerFamily(S.st) : null; }
 
 // Several tabs may be open on one round, so only the entries this tab has
 // touched are written or removed; another tab's unsent work is left alone.
@@ -102,8 +103,7 @@ function saveWork(now = false, ...keys) {
   const write = () => {
     const k = workKey();
     if (!k || !touched.size) return;
-    let data;
-    try { data = JSON.parse(localStorage.getItem(k) || "null") || {}; } catch { data = {}; }
+    const data = ScrivmarkReading.get(k) || {};
     data.compose = data.compose || {};
     data.edits = data.edits || {};
     for (const t of touched) {
@@ -116,10 +116,7 @@ function saveWork(now = false, ...keys) {
     touched.clear();
     const live = new Set([...S.st.threads, ...S.st.drafts, ...S.st.asks].map(x => x.id));
     for (const id of Object.keys(data.compose)) if (!id.startsWith("response:") && !live.has(id.split(":")[1])) delete data.compose[id];
-    try {
-      if (!Object.keys(data.compose).length && !data.popDraft && !Object.keys(data.edits).length) localStorage.removeItem(k);
-      else localStorage.setItem(k, JSON.stringify(data));
-    } catch { /* storage may be blocked; the work stays in this page */ }
+    ScrivmarkReading.set(k, Object.keys(data.compose).length || data.popDraft || Object.keys(data.edits).length ? data : null);
   };
   if (now) write(); else workTimer = setTimeout(write, 300);
 }
@@ -127,9 +124,23 @@ function saveWork(now = false, ...keys) {
 function restoreWork() {
   const k = workKey();
   if (!k) return;
-  let data = null;
-  try { data = JSON.parse(localStorage.getItem(k) || "null"); } catch { data = null; }
-  if (!data) return;
+  const data = ScrivmarkReading.get(k);
+  if (!data) {
+    // Earlier versions kept one anonymous draft per project and round.
+    const legacy = `scrivmark-work:${S.st.project.path}:${S.st.round.id}`;
+    const saved = ScrivmarkReading.get(legacy);
+    if (saved) setTimeout(() => {
+      if (workKey() !== k) return;
+      notice("There is unsent work from an older version without an author. Recover it only if it belongs to you.", 0,
+        { label:"Recover my work", run: () => {
+          if (workKey() !== k || ScrivmarkReading.get(k)) return;
+          ScrivmarkReading.set(k,saved);
+          if (!ScrivmarkReading.blocked) ScrivmarkReading.set(legacy,null);
+          restoreWork(); draw();
+        } });
+    }, 0);
+    return;
+  }
   Object.assign(S.compose, data.compose || {});
   S.popDraft = data.popDraft || null;
   S.edits = data.edits || {};
@@ -151,8 +162,13 @@ function fail(e) {
 
 // ------------------------------------------------------------------ loading
 
-let loading = 0;
-async function load(force = false) {
+let loading = 0, activeLoad;
+function load(force = false) {
+  activeLoad = loadLatest(force);
+  return activeLoad;
+}
+
+async function loadLatest(force) {
   const generation = ++loading;
   let st;
   try { st = await api("/api/state"); } catch (e) {
@@ -160,8 +176,15 @@ async function load(force = false) {
     if (!S.st) doc.replaceChildren(el("p", { class: "loading" }, `The manuscript could not be loaded: ${e.message}`));
     return;
   }
-  if (generation !== loading || (!force && st.key === S.key)) return;
+  // A filesystem event can overtake the refresh after a write. Wait for
+  // that newer page too before offering a new handover or acting on it.
+  if (generation !== loading) return activeLoad;
+  if (!force && st.key === S.key) return;
   if (S.editing) { notice("The manuscript changed elsewhere; the page will refresh when you finish editing."); return; }
+  if (S.wording && st.reading_scope === S.st.reading_scope) {
+    if (st.key !== S.key) S.wording.stale();
+    return;
+  }
   if (S.st && S.st.key !== st.key) {
     if (S.popReturn) closePop();
     if (preflightbox.open && !preflightbox.dataset.busy) {
@@ -174,10 +197,15 @@ async function load(force = false) {
     if (S.compare?.offlinePayload) S.compare.stale = true;
   }
   const keep = scrollAnchor();
+  const focus = document.activeElement.closest("#doc .scrv-b");
+  const focusedChange = document.activeElement.dataset.c;
+  ScrivmarkReading.flush();
+  const newReader = S.st?.reading_scope !== st.reading_scope;
+  const passage = !newReader && ScrivmarkReading.capture();
   const round = r => (r && r.round ? r.round.id : null);
   const proj = r => (r && r.project ? r.project.path : null);
   const switchedProj = !S.st || proj(S.st) !== proj(st);
-  const fresh = switchedProj || round(S.st) !== round(st);
+  const fresh = switchedProj || round(S.st) !== round(st) || readerFamily(S.st) !== readerFamily(st);
   if (fresh && S.st) {
     saveWork(true); S.compose = {}; S.popDraft = null; S.edits = {}; touched.clear(); closePop();
     S.compare = null; $("#comparebar").hidden = true;
@@ -188,9 +216,19 @@ async function load(force = false) {
   if (S.st && S.key !== st.key) Exchange.close();
   S.st = st; S.key = st.key;
   if (fresh) restoreWork();
+  tool.hidden = true;
+  S.sel = null;
+  if (newReader) $("#wording-undo")?.remove();
   draw();
-  if (switchedProj) scrollTo(0, 0);
-  else restoreScroll(keep);
+  if (newReader) ScrivmarkReading.mount(st.reading_scope, () => !historical() && !S.editing, !jump.has("round"));
+  else if (switchedProj) scrollTo(0, 0);
+  else if (!ScrivmarkReading.restore(passage)) restoreScroll(keep);
+  if (focus && !newReader && !historical()) {
+    const same = findBlock(focus.dataset.file, Number(focus.dataset.lines.split("-")[0]));
+    const mark = focusedChange && same && $$("[data-c]", same).find(m => m.dataset.c === focusedChange);
+    if (mark) mark.focus({ preventScroll: true });
+    else focusBlock(same);
+  }
 }
 
 function scrollAnchor() {
@@ -349,6 +387,8 @@ function draw() {
   $("#markup").disabled = !!S.compare;
   if (historical()) {
     closePop();
+    tool.hidden = true;
+    $("#wording-undo")?.remove();
     $("#statement").hidden = $("#hint").hidden = $("#files").hidden = true;
     $("#counts").textContent = S.compare ? "Compare · read only" : "Original · read only";
     $("#qdone").parentElement.hidden = $("#qsummary").hidden = true;
@@ -477,7 +517,9 @@ function drawCounts() {
         el("button", { class: "primary", onclick: () => openPreflight("close") }, "Close & merge…"),
         el("button", { onclick: () => openPreflight("return") }, "Send back to authors…"))));
   }
-  if (st.mode === "signoff") $(".hint-acts", rows[0]).prepend(Exchange.button(st));
+  if (st.mode === "signoff" || st.mode === "author") $(".hint-acts", rows[0]).prepend(Exchange.button(st));
+  if (st.mode === "waiting" && st.round.returned) rows.push(el("div", { class:"hint-row" },
+    el("span", {class:"hint-text"}, "Read the saved handover while you wait."), Exchange.button(st)));
   hint.replaceChildren(...rows);
   hint.hidden = !rows.length;
 }
@@ -543,14 +585,16 @@ function decorate() {
     }
   }
   if (S.st.mode === "reviewer" || S.st.mode === "author" || S.st.mode === "signoff") {
-    const ids = new Set(pending().map(c => c.id));
+    const changes = new Map(pending().map(c => [c.id, c]));
     for (const x of $$("[data-c]", doc)) {
-      if (!x.dataset.c.split(" ").some(id => ids.has(id))) continue;
+      const edits = x.dataset.c.split(" ").map(id => changes.get(id)).filter(Boolean);
+      if (!edits.length) continue;
       x.tabIndex = 0;
       x.setAttribute("role", "button");
-      x.setAttribute("aria-label", canDecide()
+      const words = edits.map(c => `Original “${c.base || "empty"}”. Proposed “${c.reviewer || "empty"}”.`).join(" ");
+      x.setAttribute("aria-label", words + " " + (canDecide()
         ? (S.st.mode === "reviewer" ? "Press Enter to keep or reject this edit" : "Press Enter to accept or reject this change")
-        : "Contested change: press Enter to see why");
+        : "Contested change: press Enter to see why"));
     }
   }
   for (const t of S.st.threads) if (t.line) highlight(t);
@@ -1393,8 +1437,11 @@ const sameText = c => c.type === "move" && c.base.split(/\s+/).join(" ").trim() 
 function closePop() {
   if (pop.hidden) return;
   pop.hidden = true;
+  const refresh = S.wording?.changed;
+  S.wording = null;
   if (S.popReturn && document.contains(S.popReturn)) S.popReturn.focus();
   S.popReturn = null;
+  if (refresh) load(true);
 }
 
 doc.addEventListener("click", e => {
@@ -1415,9 +1462,14 @@ pop.tabIndex = -1;
 
 function place(box, rect) {
   box.hidden = false;
-  const w = box.offsetWidth;
-  box.style.left = `${Math.max(8, Math.min(innerWidth - w - 8, rect.left + scrollX))}px`;
-  box.style.top = `${rect.bottom + scrollY + 6}px`;
+  const zoom = box.currentCSSZoom || 1;
+  const top = $("#bar").getBoundingClientRect().bottom + 4;
+  box.style.maxWidth = `${(innerWidth - 16) / zoom}px`;
+  box.style.maxHeight = `${Math.min(innerHeight * .75, innerHeight - top - 6) / zoom}px`;
+  const { width, height } = box.getBoundingClientRect();
+  const y = rect.bottom + 6 + height < innerHeight ? rect.bottom + 6 : rect.top - height - 6;
+  box.style.left = `${(Math.max(8, Math.min(innerWidth - width - 8, rect.left)) + scrollX) / zoom}px`;
+  box.style.top = `${(Math.max(top, Math.min(innerHeight - height - 6, y)) + scrollY) / zoom}px`;
 }
 
 document.addEventListener("click", e => {
@@ -1445,12 +1497,28 @@ function currentSelection() {
   pre.setStart(block, 0);
   pre.setEnd(range.startContainer, range.startOffset);
   const sameBlock = block.contains(range.endContainer);
-  const oldOrGenerated = node.closest(`${GENERATED}, ${HISTORICAL}`)
-    || $$(HISTORICAL, block).some(el => range.intersectsNode(el));
+  const tail = document.createRange();
+  tail.selectNodeContents(block);
+  if (sameBlock) tail.setStart(range.endContainer, range.endOffset);
+  else tail.setStart(range.startContainer, range.startOffset);
+  const intersects = selector => node.closest(selector) || $$(selector, block).some(el => range.intersectsNode(el));
+  const oldOrGenerated = intersects(HISTORICAL) || node.closest(GENERATED);
+  const before = sourceText(pre);
+  const blocked = !sameBlock ? "multiple" : intersects(GENERATED) ? "generated"
+    : intersects(`a, code, pre, ${HISTORICAL}`) ? "markup" : null;
+  const words = sameBlock ? range.cloneRange() : tail;
+  if (blocked === "generated") {
+    const end = range.endContainer.nodeType === 1 ? range.endContainer : range.endContainer.parentElement;
+    const startAtom = node.closest(GENERATED), endAtom = end.closest(GENERATED);
+    if (startAtom) { words.setStartBefore(startAtom); pre.setEndBefore(startAtom); }
+    if (endAtom) { words.setEndAfter(endAtom); tail.setStartAfter(endAtom); }
+  }
   return {
     file: block.dataset.file, lines: block.dataset.lines,
-    text: sameBlock && !oldOrGenerated ? sourceText(range) : "", rendered: range.toString(), before: sourceText(pre).slice(-60),
-    rect: range.getBoundingClientRect(), key: S.key,
+    text: sameBlock && !oldOrGenerated ? sourceText(range) : "", rendered: range.toString(), before: before.slice(-60),
+    rect: range.getBoundingClientRect(), key: S.key, block,
+    wording: { before: sourceText(pre), after: sameBlock ? sourceText(tail) : "", text: sourceText(words),
+      rendered: range.toString(), blocked, rev: S.st.rev, key: S.key, file: block.dataset.file, lines: block.dataset.lines },
   };
 }
 
@@ -1461,7 +1529,7 @@ document.addEventListener("selectionchange", () => {
 });
 
 async function onSelection() {
-  if (!S.st || !S.st.round || readonly() || S.editing || S.markup === "original" || S.compare) return;
+  if (!S.st || !S.st.round || readonly() || S.editing || !pop.hidden || tool.contains(document.activeElement)) return;
   const s = currentSelection();
   if (!s) {
     tool.hidden = true;
@@ -1469,6 +1537,7 @@ async function onSelection() {
     return;
   }
   S.sel = s;
+  $("[data-act=suggest]", tool).hidden = S.st.mode !== "reviewer";
   place(tool, s.rect);
   S.selPosted = true;
   api("/api/selection", { file: s.file, lines: s.lines, text: s.text, rendered: s.rendered, before: s.before, key: s.key }).catch(() => {});
@@ -1481,7 +1550,12 @@ tool.addEventListener("click", e => {
   if (!act || !S.sel) return;
   const s = S.sel;
   tool.hidden = true;
-  const ta = el("textarea", { placeholder: act === "comment" ? "Your comment…" : "What should your agent look at here?" });
+  if (readonly() || s.key !== S.key) return;
+  s.block.tabIndex = -1;
+  S.popReturn = s.block;
+  if (act === "suggest") { if (S.st.mode === "reviewer") suggestWording(s); return; }
+  const label = act === "comment" ? "Your comment" : "What should your agent look at here?";
+  const ta = el("textarea", { "aria-label": label, placeholder: act === "comment" ? "Your comment…" : label });
   const same = S.popDraft && S.popDraft.act === act && S.popDraft.quote === s.rendered && S.popDraft.file === s.file && S.popDraft.lines === s.lines;
   const kept = same ? S.popDraft.text : "";
   const other = S.popDraft && !same ? S.popDraft : null;
@@ -1523,7 +1597,133 @@ tool.addEventListener("click", e => {
 
 // ------------------------------------------------------------------ editing
 
-async function startEdit(block) {
+function focusBlock(block) {
+  if (!block?.isConnected) return;
+  block.tabIndex = -1;
+  block.focus({ preventScroll: true });
+  const rect = block.getBoundingClientRect();
+  if (rect.bottom < $("#bar").offsetHeight || rect.top > innerHeight) block.scrollIntoView({ block: "center" });
+}
+
+function wordingUndo(result, scope) {
+  if (S.st.reading_scope !== scope || historical()) return;
+  const block = findBlock(result.file, result.line);
+  focusBlock(block);
+  $("#wording-undo")?.remove();
+  const box = el("div", { class: "reading-notice", id: "wording-undo", role: "status" }, "Wording saved. ",
+    el("button", { onclick: async () => {
+      try {
+        await api("/api/undo", { change: result.undo_id, rev: S.st.rev });
+        box.remove();
+        await load(true);
+        if (S.st.reading_scope === scope) focusBlock(findBlock(result.file, result.line));
+      } catch (err) { box.replaceChildren(err.message, dismiss); }
+    } }, "Undo"));
+  const dismiss = el("button", { onclick: () => box.remove() }, "Dismiss");
+  box.append(dismiss);
+  document.body.append(box);
+}
+
+async function suggestWording(s) {
+  const body = s.wording, scope = S.st.reading_scope;
+  const key = `scrivmark-wording:${scope}`;
+  const slot = ScrivmarkReading.fingerprint(JSON.stringify([body.file, body.lines, body.before, body.text, body.after]));
+  const drafts = () => ScrivmarkReading.get(key) || {};
+  const original = body.rendered.trim().replace(/\s+/g, " ");
+  const ta = el("textarea", { id: "suggestion", "aria-label": "Proposed wording", rows: "2" });
+  const kept = drafts()[slot];
+  ta.value = kept ?? original;
+  const remember = discard => {
+    const data = drafts();
+    if (discard || ta.value === original) delete data[slot];
+    else data[slot] = ta.value;
+    ScrivmarkReading.set(key, Object.keys(data).length ? data : null);
+  };
+  let target, submitOnReady = false;
+  const status = el("div", { role: "status", class: "small" }, "Checking the selected words…");
+  const save = el("button", { class: "primary", disabled: "", onclick: send }, "Save wording");
+  const source = el("button", { hidden: "", onclick: () => { closePop(); startEdit(s.block, target); } }, "Open source editor");
+  const cancel = el("button", { onclick: () => { if (!session.changed) remember(true); closePop(); } }, "Cancel");
+  const proposal = el("ins", { class: "scrv-ins" });
+  const session = S.wording = {
+    stale() {
+      session.changed = true;
+      save.disabled = true;
+      source.hidden = true;
+      cancel.textContent = "Close and keep wording";
+      status.textContent = "The manuscript changed. Your wording is kept here. Close and select the passage again.";
+    },
+  };
+  const before = body.before.slice(-140).replace(/^.*[.!?]\s+/s, "") + (/^\s/.test(body.rendered) ? " " : "");
+  const after = (/\s$/.test(body.rendered) ? " " : "") + body.after.slice(0, 140).split(/(?<=[.!?])\s/)[0];
+  const preview = el("div", { class: "wording-preview" }, before, el("del", { class: "scrv-del" }, original), " ", proposal, after);
+  const update = () => {
+    proposal.textContent = ta.value;
+    proposal.hidden = ta.value === original;
+    if (session.changed || !target) return;
+    const markup = /[\n\r\\{}$*_\x60[\]<>#|~^@]/.test(ta.value);
+    source.hidden = !markup && target.allowed;
+    save.disabled = !source.hidden || !ta.value.trim() || ta.value === original;
+    status.textContent = target.reason || (markup ? "Line breaks or markup need a source edit."
+      : "Enter saves the wording. Esc closes and keeps an unsent edit.");
+  };
+  ta.addEventListener("input", () => { submitOnReady = false; remember(false); update(); });
+  ta.addEventListener("keydown", e => {
+    if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      if (!target) submitOnReady = true;
+      else if (!save.disabled) send();
+    }
+  });
+  const latest = Object.values(drafts()).at(-1);
+  const restored = kept != null ? el("div", { class: "muted small" }, "Restored your unsent wording.")
+    : latest && !body.blocked ? el("button", { onclick: () => {
+      ta.value = latest; remember(false); update(); ta.focus();
+    } }, "Use my previous unsent wording") : null;
+  const controls = el("div", { class: "acts" }, save, source, cancel);
+  pop.replaceChildren(el("strong", {}, "Suggest wording"), preview, ta, status, controls);
+  if (restored) pop.insertBefore(restored, status);
+  update();
+  place(pop, s.rect);
+  ta.focus();
+  ta.select();
+  try { target = await api("/api/wording", body, "Checking the selection…"); }
+  catch (err) {
+    if (S.wording === session) {
+      if (err.stale) session.stale();
+      else status.textContent = err.message;
+    }
+    return;
+  }
+  if (S.wording !== session || session.changed) return;
+  update();
+  if (!target.allowed) {
+    ta.hidden = save.hidden = preview.hidden = true;
+    source.focus();
+  }
+  place(pop, s.rect);
+  if (submitOnReady && !save.disabled) send();
+
+  async function send() {
+    if (save.disabled || S.wording !== session) return;
+    ta.readOnly = save.disabled = cancel.disabled = true;
+    try {
+      const result = await api("/api/suggest", { ...body, target, proposal: ta.value });
+      remember(true);
+      if (S.wording === session) { session.changed = false; closePop(); }
+      await load(true);
+      wordingUndo(result, scope);
+    } catch (err) {
+      if (S.wording !== session) return;
+      ta.readOnly = cancel.disabled = false;
+      if (err.stale) session.stale();
+      else { source.hidden = false; status.textContent = err.message; }
+      place(pop, s.rect);
+    }
+  }
+}
+
+async function startEdit(block, target = null) {
   if (S.editing || !editable()) return;
   const token = Symbol("edit");
   S.editing = { block, token };
@@ -1533,6 +1733,10 @@ async function startEdit(block) {
   if (!S.editing || S.editing.token !== token || !block.isConnected) {
     if (S.editing && S.editing.token === token) S.editing = null;
     return;
+  }
+  if (target && (src.file_rev !== target.file_rev || JSON.stringify(src.context) !== JSON.stringify(target.context))) {
+    S.editing = null;
+    return fail({ stale: true });
   }
   const kind = /\.(tex|ltx)$/.test(block.dataset.file) ? "LaTeX" : "Markdown";
   const ta = el("textarea", { spellcheck: "true", "aria-label": `${kind} source` });
@@ -1555,6 +1759,10 @@ async function startEdit(block) {
   block.replaceWith(box);
   ta.style.height = `${Math.max(80, ta.scrollHeight + 6)}px`;
   ta.focus();
+  if (target && ta.value === src.text) {
+    const chars = Array.from(src.text);
+    ta.setSelectionRange(...target.range.map(n => chars.slice(0, n).join("").length));
+  }
   ta.addEventListener("keydown", e => {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) save();
     if (e.key === "Escape") cancel();
@@ -1571,8 +1779,11 @@ async function startEdit(block) {
       done();
     } catch (e) { btn.disabled = false; btn.textContent = "Save"; notice(e.message, 12000); }
   }
-  function cancel() { delete S.edits[slot]; saveWork(true, `edit|${slot}`); box.replaceWith(block); done(); }
-  function done() { if (S.editing && S.editing.token === token) S.editing = null; load(true); }
+  function cancel() {
+    delete S.edits[slot]; saveWork(true, `edit|${slot}`);
+    box.replaceWith(block); focusBlock(block); done(false);
+  }
+  function done(saved = true) { if (S.editing && S.editing.token === token) S.editing = null; load(saved); }
 }
 
 // ------------------------------------------------------------------ navigation
@@ -1831,6 +2042,11 @@ $("#qdone").onchange = e => {
 // ------------------------------------------------------------------ display & outline
 
 $("#f-resolved").checked = F.resolved;
+$("#clear-history").onclick = () => {
+  ScrivmarkReading.clear(S.st.reading_scope);
+  toggleOutline(false);
+  notice("Cleared the reading position, flags and seen marks for this review. Unsent work is unchanged.", 6000);
+};
 $("#f-notes").checked = F.notes;
 syncBodyClasses();
 
@@ -2086,7 +2302,9 @@ async function runRoundAction(endpoint, payload, btn, busyLabel, successMsg, kee
   const oldText = btn ? btn.textContent : "";
   if (btn) { btn.disabled = true; btn.textContent = busyLabel; }
   try {
+    const priorScope = S.st?.reading_scope;
     const res = await api(endpoint, payload, busyLabel);
+    if (endpoint === "/api/round/close" && res.closure) ScrivmarkReading.clear(priorScope);
     if (!keepOpen) {
       if (preflightbox.open) preflightbox.close();
       if (roundbox.open) roundbox.close();
@@ -2618,8 +2836,20 @@ function shortPath(p, home) {
 
 function followJump() {
   const round = jump.get("round"), target = jump.get("item");
+  const action = jump.get("jump");
   jump.delete("round");
-  if (!S.st.round || S.st.round.id !== round || !target) { openRoundBox(); return; }
+  if (!S.st.round && action === "retry-close") return openPreflight("close", null, round);
+  if (S.st.round?.id !== round) return openRoundBox();
+  if (action === "exchange" && ["returned","responded"].includes(S.st.round.status)) return Exchange.open(S.st);
+  if (action === "drafts" && S.st.mode === "reviewer") return reviewDrafts(S.st.rev);
+  if (action === "conflict") {
+    notice("Review the conflicting source before deciding or sending changes.");
+    return toggleQueue(true);
+  }
+  if (action === "recover") return openPreflight(S.st.mode === "author" ? "respond" : "return");
+  if (["retry-close", "retry-respond", "retry-return"].includes(action)) return openPreflight(action.slice(6));
+  if (action === "return" && S.st.mode === "reviewer") return openPreflight("return");
+  if (action || !target) return openRoundBox();
   const entry = items().find(it => (it.change?.key || it.id) === target);
   if (!entry) { toggleQueue(true); return; }
   entry.go();
@@ -2633,7 +2863,8 @@ async function selectProject(path, task = null) {
     const url = new URL(res.url, location.origin);
     if (task) {
       url.searchParams.set("round", task.id);
-      if (task.checked_out && task.targets[0]) url.searchParams.set("item", task.targets[0]);
+      if (task.checked_out && task.jump) url.searchParams.set("jump", task.jump);
+      else if (task.checked_out && task.targets[0]) url.searchParams.set("item", task.targets[0]);
     }
     saveWork(true);
     location.assign(url);
@@ -2668,11 +2899,14 @@ function inboxRow(project, task) {
   return el("article", { class: "inbox-row" },
     el("div", {}, el("strong", {}, project.title || project.name),
       project.title !== project.name ? el("span", { class: "muted small" }, " · " + project.name) : null,
-      el("div", { class: "small" }, `${task.holder} · ${task.role} turn · ${task.id}`),
+      el("div", { class: "small" }, task.role ? `${task.holder} · ${task.role} turn · ${task.id}` : `Closed · ${task.id}`),
       el("div", { class: "muted small" }, task.freshness)),
     el("div", {}, el("div", {}, needed || (task.checked_out ? "No pending items" : "Open to inspect this round")),
       counts.length ? el("div", { class: "muted small" }, "Last exchange · " + counts.join(" · ")) : null),
-    el("button", { class: task.mine ? "primary" : "", onclick: () => selectProject(project.path, task) }, task.action));
+    el("div", {class:"dlg-acts"},
+      el("button", { class: task.mine ? "primary" : "", onclick: () => selectProject(project.path, task) }, task.action),
+      task.response && task.jump !== "exchange" ? el("button", {onclick: () =>
+        selectProject(project.path, {...task, jump:"exchange"}) }, "Review response") : null));
 }
 
 function projectCard(p, home, curPath, inModal = false) {
@@ -2942,12 +3176,13 @@ document.addEventListener("click", e => {
 });
 $("#markup").addEventListener("change", () => moreTools(false));
 addEventListener("pagehide", () => saveWork(true));
-const link = new BroadcastChannel("scrivmark-follow:" + projectBase);
+let link;
+try { link = new BroadcastChannel("scrivmark-follow:" + projectBase); } catch { /* private browsing */ }
 let followTimer = null;
 
 function tell(kind, block) {
   const [line] = block.dataset.lines.split("-").map(Number);
-  link.postMessage({ from: "review", kind, file: block.dataset.file, line, top: block.getBoundingClientRect().top });
+  if (!historical()) link?.postMessage({ scope: S.st?.reading_scope, from: "review", kind, file: block.dataset.file, line, top: block.getBoundingClientRect().top });
 }
 
 addEventListener("scroll", () => {
@@ -2958,9 +3193,9 @@ addEventListener("scroll", () => {
   }, 120);
 }, { passive: true });
 
-link.onmessage = e => {
+if (link) link.onmessage = e => {
   const m = e.data;
-  if (!m || m.from !== "read") return;
+  if (!m || m.scope !== S.st?.reading_scope || m.from !== "read" || historical()) return;
   const b = findBlock(m.file, m.line);
   if (!b) return;
   b.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -2969,8 +3204,21 @@ link.onmessage = e => {
 };
 
 document.addEventListener("keydown", e => {
-  if (e.target.closest("textarea, input, select") || e.metaKey || e.ctrlKey || e.altKey) return;
   if ($("dialog[open]")) return;
+  if (S.editing || !pop.hidden || e.target.closest("textarea, input, select, [contenteditable]") || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === "Escape" && !tool.hidden) {
+    tool.hidden = true;
+    getSelection().removeAllRanges();
+    focusBlock(S.sel?.block);
+    return;
+  }
+  if ((e.key === "Tab" || (e.shiftKey && e.key === "F10")) && !tool.contains(e.target) && !historical()
+      && S.st?.round && !readonly() && currentSelection()) {
+    e.preventDefault();
+    onSelection();
+    $("button:not([hidden])", tool)?.focus();
+    return;
+  }
   if (e.key === "m" && S.st && S.st.hub) { openHubBox(); return; }
   if (S.st && (S.st.mode === "home" || S.st.mode === "setup")) return;
   if (e.key === "j") step(1);

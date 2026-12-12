@@ -54,9 +54,11 @@ You never need to type git or CLI commands during a review:
 1. **Open a manuscript & start a round** — pick a repository from the
    **Manuscripts** hub (`⌂` or <kbd>m</kbd>), click the round pill at top-left
    (<kbd>r</kbd>), and click **Start review round**.
-2. **Read, edit, and comment** — hover over any paragraph and press **✎** to
-   edit its Markdown or LaTeX in place (redline appears straight away). Select
-   any passage (including reference-list entries) to leave a yellow margin
+2. **Read, edit, and comment.** Select a phrase and choose **Suggest wording**
+   during open review. Check it in context and press Enter to save. Use
+   <kbd>Shift</kbd>+<kbd>F10</kbd> to open the selection menu by keyboard.
+   For maths, links or formatting open the highlighted source, or use **✎**
+   on the paragraph. Select any passage to leave a yellow margin
    **Comment** or a blue **Ask agent** card. Edit comment text or commenter
    attribution freely until handover.
 3. **Review your edits.** Click a redline or open **Items** (<kbd>q</kbd>).
@@ -86,6 +88,12 @@ You never need to type git or CLI commands during a review:
   the CLI still share one Git branch and acting identity. The inbox shows who
   holds each round, activity in the last exchange and work outstanding. Click
   through to the next item or open the round. The inbox uses local records.
+  At sign-off, **Review response** opens the saved changes even when the
+  author added no comments. **Mark seen** and **Flag for later** are private
+  to this browser and identity. They never change a decision. Return to the
+  last passage or comparison after a reload. Use **Clear reading history**
+  under **§** to remove those marks and positions without losing unsent work.
+  If storage is blocked, save your work before closing or reloading the tab.
   **Fetch from origin** in the round menu (<kbd>r</kbd>) checks for updates.
 - **Setup and recovery.** Arrange the source files in reading order and choose
   the bibliography. If `scrivmark.toml` is invalid, inspect the error and repair
