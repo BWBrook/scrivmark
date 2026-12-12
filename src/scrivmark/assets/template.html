@@ -1,2 +1,3 @@
 $if(title)$<header class="scrv-title"><h1>$title$</h1>$for(author)$<p class="scrv-author">$author$</p>$endfor$</header>
+$elseif(author)$$for(author)$<p class="scrv-author">$author$</p>$endfor$
 $endif$$body$

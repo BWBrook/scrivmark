@@ -45,20 +45,21 @@ Now, in the viewer:
    Agent drafts appear in lavender in the margin (your live comments are warm
    yellow). **Keep & apply** or **Keep** the good ones, **Edit** if needed,
    **Drop** the rest, or approve/drop them in bulk.
-4. **Decide edits & switch Markup view.** Click any tracked change inline (or
-   open **Items** with `q`) to **Accept** or **Reject** it one by one (with
-   **Move to next**), or use the bulk **Accept all** / **Reject all** buttons.
-   Use the **Markup view** dropdown to switch between *All markup*, *Simple
-   markup* (clean text with left change bars + comments), *No markup*, and
-   *Original* (before the round began). Press **§** (`o`) to jump by section or
-   toggle resolved comments and source notes.
+4. **Review your edits.** Click a redline or open **Items** with `q`.
+   Choose **Keep edit** to clear the redline and still send the edit to the
+   author. **Reject** puts the original wording back. Try **Move to next** or
+   the bulk controls. Switch **Markup view** between *All markup*, *Simple
+   markup*, *No markup* and *Original*. Original is read-only. Press **§**
+   (`o`) to inspect source coverage, jump by section or toggle resolved comments
+   and source notes.
 5. **Ask about a passage.** Select *thermal benefits drive the choice of
    burrow*, press **Ask agent**, and type "Is this overclaimed?". The question
    waits as a blue card in your margin. Queue as many as you like while you
    read, then tell the agent "check my asks": its answers appear on the cards.
-   **Apply wording** makes a proposed rewording a real edit, and **Comment
-   from this** turns an answer into a comment for the author. Answered asks
-   are kept in the review record, as the record of how the review was done.
+   For an exact source selection, **Apply wording** makes a proposed change
+   a real edit. **Comment from this** turns an answer into a comment for the
+   author. Answered questions and answers travel with the review record,
+   even if you dismiss them. Unanswered questions stay local.
    (For a quick question, select text and just say "look at my selection".)
    The reference list works the same way: select part of an entry to comment
    on it.
@@ -67,8 +68,9 @@ There's also a doubled word in the Discussion. Fix it or leave it for the
 agent.
 
 When you're done, hand the round back: click **Return review…** in the banner
-or round menu (`r`) to review the preflight checklist and confirm (CLI:
-`scrivmark return`).
+or round menu (`r`). Inspect the paper, destination, files, answered questions
+and statement before confirming. In the CLI, preview with `scrivmark return
+--dry-run` and use `scrivmark return --confirm TOKEN` with the printed token.
 
 ## 2. Respond to it (about 2 minutes)
 
@@ -81,7 +83,7 @@ Now be the author — right in the same browser tab:
 The viewer switches straight to **Responding** mode. Click a change to
 **Accept** or **Reject** it (or press `j` to move to it and Enter to decide, or
 use **Accept all** / **Reject all**). Rejecting puts the original text back,
-and any decision can be undone from the toast or from **Items** (*Show done*).
+and you can undo a text decision from the toast or **Items** (*Show done*).
 Reply to the comments and **Resolve** them. Edit anything you like with ✎ as
 well; your own edits never need deciding.
 
@@ -102,10 +104,13 @@ git log --oneline --graph
 Have a collaborator who edited `paper.md` outside git (in an IDE, Overleaf, or
 by email)? Click **Compare** (`c`) in the viewer:
 
-- **Import offline edit:** drop their edited `.md`/`.qmd`/`.tex` file to
-  **Preview redline** first, then click **Import as tracked changes** to turn
-  every offline edit into a live scrivmark review round (CLI:
-  `scrivmark import edited.md --as "Jane Doe"`).
+- **Import offline edit.** Drop a copy of `paper.md`, check the destination
+  and choose **Preview redline**. If you know the starting revision, select it
+  to separate the collaborator's edits from changes since then. Resolve any
+  overlap before importing. Without a starting revision the upload replaces
+  the file. Click **Import as tracked changes** after checking the preview.
+  To try the CLI preview for a copy made from `main`, run
+  `scrivmark import edited.md --as "Jane Doe" --from-ref main --dry-run`.
 - **Compare git versions:** pick any two branches, tags, commits or the working
   tree to inspect a read-only redline (CLI: `scrivmark compare main..HEAD`).
 

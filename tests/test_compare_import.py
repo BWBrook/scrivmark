@@ -74,11 +74,9 @@ def test_import_offline_new_round_and_into_current_over_http(repo):
 
     # Import offline file as a new review round credited to Jane Doe
     edited = orig.replace("proves that", "tests whether").replace("should should", "should")
-    r = c.post("/api/compare/import", json={
-        "files": {"paper_jane.md": edited},
-        "author_branch": "main",
-        "reviewer": "Jane Doe",
-    })
+    payload = {"files": {"paper_jane.md": edited}, "author_branch": "main", "reviewer": "Jane Doe"}
+    plan = c.post("/api/compare", json={"kind": "import", **payload}).json()
+    r = c.post("/api/compare/import", json={**payload, "confirmation": plan["confirmation"]})
     assert r.status_code == 200
     res = r.json()
     assert res["into_current"] is False and res["changes"] == 2 and res["reviewer"]["initials"] == "JD"
@@ -96,7 +94,9 @@ def test_import_offline_new_round_and_into_current_over_http(repo):
     }).status_code == 409
 
     rev = c.get("/api/state").json()["rev"]
+    plan = c.post("/api/compare", json={"kind": "import", "files": {"paper.md": edited2}, "into_current": True}).json()
     r2 = c.post("/api/compare/import", json={
+        "confirmation": plan["confirmation"],
         "files": {"paper.md": edited2}, "into_current": True, "rev": rev,
     })
     assert r2.status_code == 200 and r2.json()["into_current"] is True and r2.json()["changes"] == 3
@@ -130,3 +130,95 @@ def test_cli_compare_and_import_commands(repo, tmp_path):
     rv = review.active(repo)
     assert rv.rec["round"]["reviewer"]["name"] == "Jane Doe"
     assert len(review.live_changes(rv)) == 2
+
+
+def test_refuses_duplicate_and_incompatible_targets_in_browser_and_cli(repo, tmp_path):
+    c = _client(repo)
+    for files in (
+        [{"name": "revised.bib", "target": "paper.md", "text": "Bibliography"}],
+        [{"name": "draft.md", "text": "A"}, {"name": "draft.md", "text": "B"}],
+    ):
+        r = c.post("/api/compare", json={"kind": "import", "files": files})
+        assert r.status_code == 400, r.text
+    paths = [tmp_path / "a.md", tmp_path / "b.md"]
+    for path in paths:
+        path.write_text(path.name)
+    for flag in [[], ["--dry-run"]]:
+        result = runner.invoke(cli_app, ["import", *(str(p) for p in paths), *flag, "--json"])
+        assert result.exit_code == 1 and "unique destination" in str(result.exception)
+    assert gitutil.current_branch(repo) == "main" and not gitutil.dirty_paths(repo)
+
+
+def test_import_plan_binds_incoming_files_and_destination_and_keeps_backup(repo):
+    rv = rounds.start(repo)
+    c = _client(repo)
+    paper = repo / "paper.md"
+    text = paper.read_text()
+    files = [{"name": "revised.md", "text": text.replace("120 burrows", "132 burrows")},
+             {"name": "revised.bib", "text": (repo / "refs.bib").read_text().replace("2002", "2019")}]
+    body = {"kind": "import", "into_current": True, "files": files}
+    plan = c.post("/api/compare", json=body).json()
+    assert [m["target"] for m in plan["mapping"]] == ["paper.md", "refs.bib"]
+    edit(repo, "heat and cold", "heat and frost")
+    newer = paper.read_bytes()
+    stale = {**body, "rev": rv.rev(), "confirmation": plan["confirmation"]}
+    assert c.post("/api/compare/import", json=stale).status_code == 409
+    assert paper.read_bytes() == newer
+    fresh = c.post("/api/compare", json=body).json()
+    payload = {**body, "rev": fresh["rev"], "confirmation": fresh["confirmation"]}
+    files[0]["text"] += "Tampering"
+    assert c.post("/api/compare/import", json=payload).status_code == 409
+    files[0]["text"] = files[0]["text"].removesuffix("Tampering")
+    result = c.post("/api/compare/import", json=payload).json()
+    assert (repo / result["backup"] / "paper.md").read_bytes() == newer
+    assert result["file_changes"] == 1 and result["changes"] == 2
+    assert "2019" in (repo / "refs.bib").read_text()
+
+
+def test_import_from_review_branch_uses_the_author_version_in_both_paths(repo, tmp_path):
+    import json
+
+    rounds.start(repo)
+    edit(repo, "120 burrows", "135 burrows")
+    git(repo, "commit", "-qam", "Reviewer edit")
+    path = tmp_path / "draft.md"
+    path.write_text((repo / "paper.md").read_text())
+    result = runner.invoke(cli_app, ["import", str(path), "--dry-run", "--json"])
+    assert result.exit_code == 0, result.output
+    preview = json.loads(result.output)
+    assert preview["branch"] == "main" and len(preview["changes"]) == 1
+    result = runner.invoke(cli_app, ["import", str(path), "--confirm", preview["confirmation"], "--json"])
+    assert result.exit_code == 0 and json.loads(result.output)["changes"] == 1, result.output
+
+
+def test_three_way_plan_separates_sides_and_blocks_overlapping_edits(repo):
+    import pytest
+
+    base = gitutil.rev(repo, "HEAD")
+    paper = repo / "paper.md"
+    original = paper.read_text()
+    edit(repo, "heat and cold", "heat and frost")
+    git(repo, "commit", "-qam", "Later author changes")
+    overlap = {"edited.md": original.replace("heat and cold", "heat and snow")}
+    plan, _, _ = compare.import_plan(repo, overlap, source_ref=base)
+    assert "paper.md" in plan["conflicts"]
+    with pytest.raises(ScrivError, match="overlapping"):
+        compare.import_offline(repo, overlap, source_ref=base)
+    assert gitutil.current_branch(repo) == "main" and not gitutil.dirty_paths(repo)
+    clear = {"edited.md": original.replace("120 burrows", "135 burrows")}
+    plan, _, _ = compare.import_plan(repo, clear, source_ref=base)
+    assert len(plan["author_changes"]) == len(plan["offline_changes"]) == len(plan["changes"]) == 1
+    assert not plan["conflicts"]
+    result = compare.import_offline(repo, clear, source_ref=base, confirmation=plan["confirmation"])
+    assert result["changes"] == 1 and "frost" in paper.read_text() and "135 burrows" in paper.read_text()
+
+
+def test_import_preview_preserves_selected_manifest_after_repair(repo, tmp_path):
+    path = repo / "TUTORIAL.md"
+    config.write(repo, ["TUTORIAL.md"], [], None)
+    incoming = {"renamed.md": path.read_text() + "\nMore detailed instructions.\n"}
+    plan, _, _ = compare.import_plan(repo, incoming)
+    assert plan["files_changed"] == ["TUTORIAL.md"]
+    assert plan["mapping"] == [{"name": "renamed.md", "target": "TUTORIAL.md"}]
+    result = compare.import_offline(repo, incoming, confirmation=plan["confirmation"])
+    assert result["files"] == ["TUTORIAL.md"] and path.read_text() == incoming["renamed.md"]

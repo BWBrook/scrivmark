@@ -47,11 +47,10 @@ def test_an_editor_from_another_round_cannot_save(repo):
     assert second.id != first.id
     before = (repo / "paper.md").read_text()
     c = client(repo)
-    r = c.post("/api/source", json={"file": "paper.md", "first": 8, "last": 8, "text": "Stale edit.",
-                                    "file_rev": src["file_rev"], "round": src["round"]})
+    r = c.post("/api/source", json={**src, "text": "Stale edit."})
     assert r.status_code == 409 and (repo / "paper.md").read_text() == before
-    ok = c.post("/api/source", json={"file": "paper.md", "first": 8, "last": 8, "text": "Fresh edit.",
-                                     "file_rev": src["file_rev"], "round": second.id})
+    fresh = c.get("/api/source?file=paper.md&lines=8-8").json()
+    ok = c.post("/api/source", json={**fresh, "text": "Fresh edit."})
     assert ok.status_code == 200 and "Fresh edit." in (repo / "paper.md").read_text()
 
 

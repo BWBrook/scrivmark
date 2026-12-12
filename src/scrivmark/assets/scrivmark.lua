@@ -8,7 +8,7 @@
 local stringify = pandoc.utils.stringify
 local cache = dofile(pandoc.path.join({ pandoc.path.directory(PANDOC_SCRIPT_FILE), "citecache.lua" }))
 local nonce = ""
-local TRUSTED_KEYS = { file = true, lines = true, c = true }
+local TRUSTED_KEYS = { file = true, lines = true, c = true, document = true }
 local SAFE_KEYS = { width = true, height = true, title = true, lang = true, dir = true }
 local labels = {}
 local counts = { fig = 0, tbl = 0, eq = 0 }
@@ -73,9 +73,9 @@ local sanitize = {
 
 -- pass 1: labels ---------------------------------------------------------
 
-local function eq_label(para)
+local function eq_label(para, start)
   local c = para.content
-  for i = 1, #c do
+  for i = start, #c do
     if c[i].t == "Math" and c[i].mathtype == "DisplayMath" then
       local j = i + 1
       if c[j] and (c[j].t == "Space" or c[j].t == "SoftBreak") then j = j + 1 end
@@ -139,15 +139,19 @@ local function label_pass(blocks, old)
       return t
     end,
     Para = function(p)
-      local i, j, id = eq_label(p)
-      if not id then return nil end
-      local math = p.content[i]
-      for _ = i + 1, j do p.content:remove(i + 1) end
-      if old then return p end
-      counts.eq = counts.eq + 1
-      labels[id] = { kind = "eq", n = counts.eq }
-      p.content[i] = pandoc.Span({ math, pandoc.Span({ pandoc.Str("(" .. counts.eq .. ")") }, { class = "scrv-eqno" }) },
-        { id = id, class = "scrv-eq" })
+      local i, j, id = eq_label(p, 1)
+      if not i then return nil end
+      while i do
+        local math = p.content[i]
+        for _ = i + 1, j do p.content:remove(i + 1) end
+        if not old then
+          counts.eq = counts.eq + 1
+          labels[id] = { kind = "eq", n = counts.eq }
+          p.content[i] = pandoc.Span({ math, pandoc.Span({ pandoc.Str("(" .. counts.eq .. ")") }, { class = "scrv-eqno" }) },
+            { id = id, class = "scrv-eq" })
+        end
+        i, j, id = eq_label(p, i + 1)
+      end
       return p
     end,
     Header = function(h)
@@ -223,7 +227,7 @@ local function refs_pass(blocks, dir, old)
   return blocks:walk({
     traverse = "topdown",
     Div = function(d)
-      local f = d.attributes["file"]
+      local f = d.attributes["document"] or d.attributes["file"]
       local is_old = old or has_class(d, "scrv-old")
       if f or has_class(d, "scrv-old") then
         d.content = refs_pass(d.content, f and dirname(f) or dir, is_old)
@@ -242,13 +246,19 @@ local function refs_pass(blocks, dir, old)
 end
 
 local function render_deleted_cites(doc)
-  if #deleted_cites == 0 or not doc.meta.bibliography then return doc end
+  if #deleted_cites == 0 then return doc end
   local paras = {}
   for _, cite in ipairs(deleted_cites) do
     table.insert(paras, pandoc.Para({ cite }))
   end
   local m = {}
   for k, v in pairs(doc.meta) do m[k] = v end
+  local previous = m["scrv-previous-" .. nonce]
+  if previous then
+    m.bibliography = previous.bibliography
+    m.csl = previous.csl and stringify(previous.csl) ~= "" and previous.csl or nil
+  end
+  if not m.bibliography then return doc end
   m["suppress-bibliography"] = true
   m = pandoc.Meta(m)
   local ok, done = pcall(cache.citeproc, pandoc.Pandoc(paras, m), cache.dir(doc.meta))
@@ -322,9 +332,36 @@ end
 
 local comments = { Para = comment_block, Plain = comment_block }
 
+local function byline(author)
+  if pandoc.utils.type(author) ~= "table" then return author end
+  if author.name then return byline(author.name) end
+  if author.literal then return author.literal end
+  local parts = {}
+  for _, key in ipairs({ "given", "family" }) do
+    if author[key] then table.insert(parts, stringify(author[key])) end
+  end
+  if #parts == 0 then io.stderr:write("scrivmark: cannot determine structured author name\n") end
+  return table.concat(parts, " ")
+end
+
 function Pandoc(doc)
   nonce = doc.meta["scrv-nonce"] and stringify(doc.meta["scrv-nonce"]) or ""
+  if doc.meta["scrv-bib"] and stringify(doc.meta["scrv-bib"]) == "none" then doc.meta.bibliography = nil end
+  if doc.meta["scrv-style"] and stringify(doc.meta["scrv-style"]) == "none" then doc.meta.csl = nil end
   doc = doc:walk(sanitize)
+  local authors = doc.meta.author
+  if authors then
+    if pandoc.utils.type(authors) ~= "List" then authors = pandoc.List({ authors }) end
+    doc.meta.author = authors:map(byline)
+  end
+  local abstract = doc.meta.abstract
+  if abstract then
+    if pandoc.utils.type(abstract) == "Inlines" then abstract = { pandoc.Para(abstract) } end
+    doc.blocks = doc.blocks:walk({ Div = function(d)
+      if has_class(d, "scrv-abstract") then d.content = abstract; return d end
+    end })
+    doc.meta.abstract = nil
+  end
   doc = doc:walk(comments)
   doc.blocks = label_pass(doc.blocks, false)
   doc.blocks = refs_pass(doc.blocks, "", false)

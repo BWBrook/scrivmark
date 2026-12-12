@@ -59,10 +59,21 @@ def load(root: Path) -> Manuscript:
     if not path.exists():
         raise ScrivError(f"No {CONFIG} in {root}. Run `scrivmark init` first.")
     try:
-        data = tomllib.loads(path.read_text())
+        return load_text(root, path.read_text())
+    except UnicodeDecodeError as e:
+        raise ScrivError(f"{CONFIG} must be UTF-8 text.") from e
+
+
+def load_text(root: Path, text: str) -> Manuscript:
+    try:
+        data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise ScrivError(f"{CONFIG} is not valid TOML: {e}") from e
     m = data.get("manuscript", {})
+    if not isinstance(m, dict) or not isinstance(data.get("viewer", {}), dict):
+        raise ScrivError(f"{CONFIG} needs [manuscript] and optional [viewer] tables.")
+    if "title" in m and not isinstance(m["title"], str):
+        raise ScrivError(f"{CONFIG} needs a text title.")
     files = m.get("files") or []
     if not files:
         raise ScrivError(f"{CONFIG} lists no manuscript files")
@@ -74,7 +85,9 @@ def load(root: Path) -> Manuscript:
     bib = [inside(root, b, "Bibliography") for b in bib]
     csl = inside(root, m["csl"], "CSL style") if m.get("csl") else None
     port = data.get("viewer", {}).get("port")
-    return Manuscript(root, files, bib, csl, m.get("title"), int(port) if port else None)
+    if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+        raise ScrivError(f"{CONFIG} needs a viewer port between 1 and 65535.")
+    return Manuscript(root, files, bib, csl, m.get("title"), port)
 
 
 def _makedoc(root: Path) -> dict | None:
@@ -189,14 +202,18 @@ def _toml(s: str) -> str:
     return json.dumps(s, ensure_ascii=False)
 
 
-def write(root: Path, files: list[str], bibliography: list[str], csl: str | None) -> Path:
+def manifest_text(files: list[str], bibliography: list[str], csl: str | None) -> str:
     lines = ["[manuscript]", "# Source files in reading order."]
     lines.append("files = [" + ", ".join(_toml(f) for f in files) + "]")
     lines.append("bibliography = [" + ", ".join(_toml(b) for b in bibliography) + "]")
     if csl:
         lines.append(f"csl = {_toml(csl)}")
+    return "\n".join(lines) + "\n"
+
+
+def write(root: Path, files: list[str], bibliography: list[str], csl: str | None) -> Path:
     path = root / CONFIG
-    path.write_text("\n".join(lines) + "\n")
+    path.write_text(manifest_text(files, bibliography, csl))
     return path
 
 

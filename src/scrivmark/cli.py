@@ -20,6 +20,7 @@ app = typer.Typer(
 )
 
 Json = Annotated[bool, typer.Option("--json", help="Machine-readable output for agents.")]
+Confirm = Annotated[Optional[str], typer.Option("--confirm", help="Require this exact --dry-run confirmation.")]
 Expect = Annotated[Optional[str], typer.Option("--expect", help="Refuse if the review has changed since this revision.")]
 
 
@@ -67,9 +68,18 @@ def _preview(command: str, pf: dict, as_json: bool) -> None:
     elif command == "close":
         d = pf["decisions"]
         lines.append(f"  Decided: {d['accepted']} accepted, {d['rejected']} rejected, {d['superseded']} superseded")
+    if pf.get("target_branch"):
+        lines.append(f"  Destination: {pf['destination']}")
+        lines.append(f"  Author branch: {pf['target_branch']} · {pf.get('target_commit') or 'new branch'}")
+    lines += [f"  {p}" + (" (outside manuscript)" if p in pf["outside"] else "") for p in pf["paths"]]
+    lines += [f"  Incoming from author: {p}" for p in pf.get("target_paths", [])]
+    lines += [f"  Shared exchange with {a.get('answered_by') or 'unnamed agent'}: {a['question']} → {a['answer']}"
+              for a in pf.get("asks", [])]
     lines += [f"  Note: {n}" for n in pf["notes"]]
     lines.append("Ready. This will:" if pf["ready"] else "Not ready. Once cleared, this will:")
     lines += [f"  - {w}" for w in pf["will"]]
+    if pf.get("confirmation"):
+        lines.append(f"Use --confirm {pf['confirmation']} to require this preview.")
     _emit(pf, as_json, "\n".join(lines))
     raise typer.Exit(0 if pf["ready"] else 1)
 
@@ -292,10 +302,12 @@ def start(author_branch: Annotated[Optional[str], typer.Option(help="Branch to r
 
 @app.command()
 def abandon(force: Annotated[bool, typer.Option(help="Abandon it even with kept comments or edits.")] = False,
-            as_json: Json = False):
+            dry_run: DryRun = False, confirm: Confirm = None, as_json: Json = False):
     """Give up a round you have not returned yet, to restart or drop the review
     (reviewer). Its last state stays under a git tag, so it can be recovered."""
-    info = rounds.abandon(_root(), force)
+    if dry_run:
+        _preview("abandon", rounds.preflight(_root(), step="abandon", force=force), as_json)
+    info = rounds.abandon(_root(), force, confirmation=confirm)
     msg = (f"Abandoned round {info['round']} and went back to {info['branch']}. Its last state is tagged "
            f"{info['tag']}" + (f" ({info['threads']} comment(s), {len(info['files'])} edited file(s))" if
                                info["threads"] or info["files"] else "")
@@ -322,13 +334,13 @@ def request(reviewer: Annotated[str, typer.Option(help="Reviewer's name.")],
 def return_(push: Annotated[bool, typer.Option(help="Push the round to origin if there is one.")] = True,
             statement: Annotated[Optional[str], typer.Option(
                 help="Restate how this review was done (replaces the one set at start).")] = None,
-            by: By = None, dry_run: DryRun = False, as_json: Json = False):
+            by: By = None, dry_run: DryRun = False, confirm: Confirm = None, as_json: Json = False):
     """Hand the review back to the author (reviewer). After the authors have
     responded, send the round back to them for another turn."""
     if dry_run:
         _preview("return", rounds.preflight(_root(), statement=statement, push=push, step="return", agent=_agent(by)),
                  as_json)
-    info = rounds.return_round(_root(), push, statement, _agent(by))
+    info = rounds.return_round(_root(), push, statement, _agent(by), confirmation=confirm)
     if info.get("to") == "author":
         _emit(info, as_json, _handover_text(info))
         return
@@ -360,12 +372,12 @@ def _handover_text(info: dict) -> str:
 
 @app.command()
 def respond(push: Annotated[bool, typer.Option(help="Push the round to origin if there is one.")] = True,
-            by: By = None, dry_run: DryRun = False, as_json: Json = False):
+            by: By = None, dry_run: DryRun = False, confirm: Confirm = None, as_json: Json = False):
     """Hand the round back to the reviewer to sign off (authors). Every change
     must be decided; threads you disagree on can stay open."""
     if dry_run:
-        _preview("respond", rounds.preflight(_root(), push=push, step="respond"), as_json)
-    info = rounds.respond(_root(), push, _agent(by))
+        _preview("respond", rounds.preflight(_root(), push=push, step="respond", agent=_agent(by)), as_json)
+    info = rounds.respond(_root(), push, _agent(by), confirmation=confirm)
     _emit(info, as_json, _handover_text(info))
 
 
@@ -435,11 +447,12 @@ def open_(round_id: Annotated[str, typer.Argument(help="Round id, e.g. 2026-11-0
 @app.command()
 def close(round_id: Annotated[Optional[str], typer.Argument(help="Round to finish closing, if not checked out.")] = None,
           force: Annotated[bool, typer.Option(help="Close even with undecided changes or open comments.")] = False,
-          push: Annotated[bool, typer.Option()] = True, dry_run: DryRun = False, as_json: Json = False):
+          push: Annotated[bool, typer.Option()] = True, dry_run: DryRun = False,
+          confirm: Confirm = None, as_json: Json = False):
     """Finish the round and merge it into the author branch (author)."""
     if dry_run:
-        _preview("close", rounds.preflight(_root(), round_id, push=push, force=force), as_json)
-    info = rounds.close_round(_root(), force, push, round_id)
+        _preview("close", rounds.preflight(_root(), round_id, push=push, force=force, step="close"), as_json)
+    info = rounds.close_round(_root(), force, push, round_id, confirmation=confirm)
     d = info["decisions"]
     _emit(info, as_json, f"Closed round {info['round']} and merged it into {info['merged_into']}: "
           f"{d['accepted']} accepted, {d['rejected']} rejected, {d['superseded']} superseded by your edits.\n"
@@ -525,39 +538,42 @@ def import_(
     branch: Annotated[Optional[str], typer.Option("--branch", help="Author branch to start the new round from.")] = None,
     statement: Annotated[Optional[str], typer.Option(help="Review statement for the new round.")] = None,
     into_current: Annotated[bool, typer.Option("--into-current", help="Import into the currently checked-out open review round.")] = False,
+    source_ref: Annotated[Optional[str], typer.Option("--from-ref", help="Version the collaborator edited, for a three-way merge.")] = None,
     dry_run: DryRun = False,
+    confirm: Confirm = None,
     as_json: Json = False,
 ):
     """Turn offline-edited manuscript file(s) into live tracked changes in a scrivmark review round."""
     from . import compare
 
     root = _root()
-    ms = config.load(root)
     if target and len(files) > 1:
         raise ScrivError("--target applies only when importing a single file.")
-    incoming: dict[str, str] = {}
-    for p in files:
-        resolved = p.expanduser()
-        rel = compare.match_target(ms, resolved.name, target)
-        incoming[rel] = _read_offline_path(resolved)
+    incoming = [{"name": p.name, "target": target, "text": _read_offline_path(p.expanduser())} for p in files]
     if dry_run:
-        base_ref = compare.WORKTREE if into_current else (branch or gitutil.current_branch(root))
-        res = compare.compare_offline(root, incoming, base_ref=base_ref, include_html=False)
-        out = {k: v for k, v in res.items() if k != "html"}
-        lines = [f"Preview import into {'current round' if into_current else f'new round from {base_ref}'} (nothing changed): "
-                 f"{len(res['changes'])} tracked change(s) in {', '.join(res['files_changed']) or 'no files'}"]
-        for c in res["changes"]:
-            lines.append(f"  {c['id']:>5}  {c['file']}:{c['line']}  {_short(c['base'])!r} → {_short(c['new'])!r}")
-        _emit(out, as_json, "\n".join(lines))
+        res, _, _ = compare.import_plan(root, incoming, branch, into_current, source_ref, include_html=False)
+        res.pop("html", None)
+        lines = [f"Preview import into {res['base_label']} ({len(res['changes'])} changes)"]
+        lines += [f"  {m['name']} → {m['target']}" for m in res["mapping"]]
+        for key, label in (("offline_changes", "From collaborator"), ("author_changes", "Since the starting version"),
+                           ("changes", "To import")):
+            for c in res.get(key, []):
+                lines.append(f"  {label} · {c['file']}:{c['line']}  {_short(c['base'])!r} → {_short(c['new'])!r}")
+        lines.extend(f"Conflict in {rel}\n{text}" for rel, text in res["conflicts"].items())
+        if not res["conflicts"]:
+            lines.append(f"Use --confirm {res['confirmation']} to require this preview.")
+        _emit(res, as_json, "\n".join(lines))
+        if res["conflicts"]:
+            raise typer.Exit(1)
         return
     res = compare.import_offline(
         root, incoming, author_branch=branch, reviewer_name=as_, reviewer_initials=initials,
-        statement=statement, into_current=into_current,
+        statement=statement, into_current=into_current, source_ref=source_ref, confirmation=confirm,
     )
     where = f"current round {res['round']}" if res["into_current"] else f"new round {res['round']} (branch {res['branch']})"
     _emit(res, as_json,
           f"Imported {', '.join(res['files'])} into {where}: {res['changes']} live tracked change(s).\n"
-          "Run `scrivmark serve` to accept or reject changes one by one or in bulk.")
+          "Open the viewer to keep or reject edits." + (f" Previous files saved in {res['backup']}." if res["backup"] else ""))
 
 
 @app.command()
@@ -568,9 +584,13 @@ def status(as_json: Json = False):
     r, c, t = s["round"], s["changes"], s["threads"]
     turn = {"open": "the reviewer reviews", "returned": "the authors respond",
             "responded": "the reviewer signs off", "closed": "closed"}[r["status"]]
+    live = s["live_changes"]
+    label = (f"Live edits: {live['pending']} pending, {live['kept']} kept, {live['undoable_rejections']} rejected"
+             if r["status"] == "open" else
+             f"Author decisions: {c['pending']} pending, {c['accepted']} accepted, {c['rejected']} rejected, {c['superseded']} superseded")
     human = (f"Round {r['id']} ({r['status']}: {turn}), reviewer {r['reviewer']['name']}"
              + (f", authors {r['author']['name']}" if r.get("author") else "") + "\n"
-             f"Changes: {c['pending']} pending, {c['accepted']} accepted, {c['rejected']} rejected, {c['superseded']} superseded\n"
+             f"{label}\n"
              f"Comments: {t['open']} open, {t['resolved']} resolved, {t['orphaned']} orphaned\n"
              f"Drafts: {s['drafts']}\nRevision: {s['rev']}"
              + (f"\nNot yet committed: {', '.join(s['uncommitted'])} (`scrivmark {_commits(r['status'])}` commits the round)"
@@ -596,19 +616,20 @@ def rounds_(as_json: Json = False):
 def changes(undecided: Annotated[bool, typer.Option(help="Only pending changes.")] = False, as_json: Json = False):
     """List the reviewer's changes and their state."""
     rv = review.active(_root())
-    if rv.status == "open":
-        raise ScrivError("The change list is frozen when the reviewer returns the round.")
-    cs = [c for c in review.changes(rv) if not undecided or c["state"] == "pending"]
-    lines = []
+    live = rv.status == "open"
+    entries = review.live_changes(rv) if live else review.changes(rv)
+    cs = [dict(c, stage="live" if live else "frozen",
+               action="kept" if live and c["state"] == "accepted" else c["state"]) for c in entries if not undecided or c["state"] == "pending"]
+    lines = ["Live reviewer edits (kept edits still go to the author)"] if live else []
     for c in cs:
         if c["type"] == "file":
-            lines.append(f"{c['id']:>4}  {c['state']:<10} {c['reviewer']}")
+            lines.append(f"{c['id']:>4}  {c['action']:<10} {c['reviewer']}")
         elif c["type"] == "move":
             where = f" from line {c['from_line']} to line {c['line']}" if "line" in c else ""
             edited = "" if " ".join(c["base"].split()) == " ".join(c["reviewer"].split()) else " and edited"
-            lines.append(f"{c['id']:>4}  {c['state']:<10} {c['file']}: moved{where}{edited}: {_short(c['reviewer'])!r}")
+            lines.append(f"{c['id']:>4}  {c['action']:<10} {c['file']}: moved{where}{edited}: {_short(c['reviewer'])!r}")
         else:
-            lines.append(f"{c['id']:>4}  {c['state']:<10} {c['file']}: {_short(c['base'])!r} → {_short(c['reviewer'])!r}")
+            lines.append(f"{c['id']:>4}  {c['action']:<10} {c['file']}: {_short(c['base'])!r} → {_short(c['reviewer'])!r}")
     _emit(cs, as_json, "\n".join(lines) or "No changes.")
 
 
@@ -677,6 +698,16 @@ def _decide(ids: list[str], all_: bool, decision: str, expect: str | None, as_js
     if not ids:
         raise ScrivError("Name the changes, e.g. `scrivmark accept c1 c3`, or use --all.")
     done = []
+    if all_:
+        result = review.decide_all(rv, decision, _who(rv), expect, because, agent, stop_on_conflict=True)
+        if result["skipped"]:
+            failed = result["skipped"][0]
+            out = {"done": result["done"], "failed": failed, "remaining": ids[ids.index(failed["id"]) + 1:],
+                   "rev": rv.rev()}
+            _emit(out, as_json, f"{decision.capitalize()} {len(out['done'])}. Stopped at {failed['id']}: {failed['reason']}")
+            raise typer.Exit(1)
+        done = [review._find_change(rv, cid) for cid in result["done"]]
+        ids = []
     for i, cid in enumerate(ids):
         try:
             done.append(review.decide(rv, cid, decision, _who(rv), _chain(rv, expect, i), because, agent))
@@ -976,6 +1007,8 @@ def selection(as_json: Json = False):
     stale = rv.text(sel["file"]) is None or revision(rv.root, [sel["file"]]) != sel["file_rev"]
     sel["stale"] = stale
     _emit(sel, as_json, f"{sel['file']} lines {sel['lines'][0]}-{sel['lines'][1]}" + (" (STALE: file changed)" if stale else "")
+          + (f"\nDiscussion only · selected {sel.get('rendered', sel.get('text', ''))!r}"
+             if not sel.get("selection", {}).get("replaceable") else "")
           + f"\n{sel['exact']}")
 
 
@@ -1010,7 +1043,7 @@ def answer(ask_id: str, body: Annotated[str, typer.Option(help="Your answer, sho
     """Answer an ask; the answer appears on its card in the viewer (agents).
     Answered asks are kept in the round record when the round is returned."""
     rv = review.active(_root())
-    a = review.update_ask(rv, ask_id, answer=body, wording=wording, by=by)
+    a = review.update_ask(rv, ask_id, answer=body, wording=wording, by=_agent(by))
     _emit(a, as_json, f"Answered {a['id']}.")
 
 
@@ -1061,6 +1094,14 @@ def hub_(
         return
     if ensure:
         u = server.ensure_hub(port or server.DEFAULT_PORT)
+        if path:
+            target = hubmod.resolve_repo(str(path))
+            hubmod.remember(target)
+            u = u.replace("/?t=", server.project_url(target) + "?t=")
+        if open_browser:
+            import webbrowser
+            if not webbrowser.open(u):
+                raise ScrivError("Could not open the default browser. Run scrivmark hub --ensure for the address.")
         _emit({"url": u}, as_json, u)
         return
     initial = hubmod.resolve_repo(str(path)) if path else None

@@ -10,8 +10,8 @@ import time
 import pytest
 import uvicorn
 
-from conftest import edit
-from scrivmark import review, rounds
+from conftest import edit, git
+from scrivmark import hub, review, rounds
 from scrivmark.server import Viewer, build_app
 
 sync_api = pytest.importorskip("playwright.sync_api")
@@ -49,11 +49,11 @@ def view(repo, browser):
     """Call it once the round is set up: it serves the repository and returns a page on the viewer."""
     made = []
 
-    def open_page(width=1200, height=800):
+    def open_page(width=1200, height=800, *, home=False):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        viewer = Viewer(repo, port)
+        viewer = Viewer(None if home else repo, port, hub_mode=home)
         server = uvicorn.Server(uvicorn.Config(build_app(viewer), host="127.0.0.1", port=port, log_level="error",
                                                timeout_graceful_shutdown=1))
         thread = threading.Thread(target=server.run, daemon=True)
@@ -65,7 +65,7 @@ def view(repo, browser):
         made.append((server, thread, context))
         page = context.new_page()
         page.goto(f"http://127.0.0.1:{port}/?t={viewer.token}")
-        page.wait_for_selector("#doc .scrv-b")
+        page.wait_for_selector(".hub-search" if home else "#doc .scrv-b")
         return page
 
     yield open_page
@@ -237,3 +237,161 @@ def test_a_moved_paragraph_is_one_stop_and_rejecting_it_puts_it_back(repo, view,
     page.locator("#pop").get_by_role("button", name="Reject").click()
     expect(page.locator("#counts")).to_contain_text("0 changes to decide")
     assert (repo / "paper.md").read_text() == old
+
+
+def test_two_hub_tabs_hold_distinct_rounds_edits_and_drafts(repo, view, tmp_path, monkeypatch):
+    monkeypatch.setenv("SCRIVMARK_CONFIG_DIR", str(tmp_path / "settings"))
+    hub.set_roots([str(tmp_path)])
+    other = hub.create_tutorial(tmp_path / "second")
+    first = rounds.start(repo, statement="Read only manuscript A.")
+    second = rounds.start(other, statement="Review of manuscript B.")
+    assert first.id == second.id
+    page = view(home=True)
+    url = page.url
+    task = page.locator(".inbox-row").filter(has_text="ms").first
+    expect(task).to_be_visible()
+    page.locator(".hub-card").filter(has_text=str(repo)).get_by_text("Open", exact=True).click()
+    expect(page.locator("#hubname")).to_have_text(repo.name)
+    expect(page.locator("#doc .scrv-b").first).to_be_visible()
+    assert "/p/" in page.url
+    assert page.locator("#doc img").first.get_attribute("src").startswith("/p/")
+    select(page, "imperfect detection")
+    page.click('#tool [data-act="comment"]')
+    page.fill("#pop textarea", "Draft for manuscript A only")
+    page.reload()
+    expect(page.locator("#doc .scrv-b").first).to_be_visible()
+    block = page.locator("#doc .scrv-b").filter(has_text="imperfect detection").first
+    block.hover()
+    block.locator(".edit").click()
+    field = page.locator(".editor textarea")
+    field.fill(field.input_value().replace("heat and cold", "heat and frost"))
+    tab = page.context.new_page()
+    tab.goto(url)
+    tab.locator(".hub-card").filter(has_text=str(other)).get_by_text("Open", exact=True).click()
+    expect(tab.locator("#hubname")).to_have_text(other.name)
+    select(tab, "imperfect detection")
+    tab.click('#tool [data-act="comment"]')
+    expect(tab.locator("#pop textarea")).to_have_value("")
+    page.locator(".editor button.primary").click()
+    expect(page.locator("#doc .scrv-ins").first).to_contain_text("frost")
+    assert "heat and frost" in (repo / "paper.md").read_text()
+    assert "heat and frost" not in (other / "paper.md").read_text()
+    page.locator("#hint").get_by_text("Return review…").click()
+    expect(page.locator("#pf-body button.primary")).to_be_enabled()
+    tab.reload()
+    expect(tab.locator("#hubname")).to_have_text(other.name)
+    expect(page.locator("#pf-title")).to_contain_text(repo.name)
+    page.locator("#pf-body button.primary").click()
+    expect(page.locator("#mode")).to_have_text("Waiting")
+    assert review.active(repo).status == "returned"
+    assert review.active(other).status == "open"
+
+
+def test_popup_has_fixed_revision_and_next_wraps_in_reading_order(repo, view):
+    rounds.start(repo)
+    edit(repo, "120 burrows", "132 burrows")
+    page = view()
+    page.locator('#doc [data-c="e1"][tabindex]').first.click()
+    expect(page.locator("#pop")).to_contain_text("132")
+    edit(repo, "heat and cold", "heat and frost")
+    edit(repo, "The data was", "The data were")
+    expect(page.locator('#doc [data-c="e3"]').first).to_be_visible()
+    expect(page.locator("#pop")).to_be_hidden()
+    page.locator('#doc [data-c="e2"][tabindex]').first.click()
+    page.locator("#pop input[type=checkbox]").check()
+    page.locator("#pop").get_by_text("Keep edit").click()
+    expect(page.locator("#pop")).to_contain_text("were")
+    page.locator("#pop").get_by_text("Keep edit").click()
+    expect(page.locator("#pop")).to_contain_text("frost")
+
+
+def test_comparison_is_read_only_and_stale_import_cannot_run(repo, view):
+    rounds.start(repo)
+    edit(repo, "120 burrows", "132 burrows")
+    page = view()
+    page.click("#queuebtn")
+    page.select_option("#markup", "original")
+    expect(page.locator("#qlist")).to_contain_text("Original is read only")
+    expect(page.locator("#queue button.danger")).to_have_count(0)
+    page.click("#comparebtn")
+    text = (repo / "paper.md").read_text().replace("132 burrows", "180 burrows")
+    page.locator('#comparebody input[type=file]').set_input_files({
+        "name": "offline.md", "mimeType": "text/plain", "buffer": text.encode()})
+    page.locator('#comparebody input[value=cur]').check()
+    page.locator('#comparebody').get_by_text("Preview redline").click()
+    expect(page.locator("#comparebar button.primary")).to_be_visible()
+    expect(page.locator("#qlist")).to_contain_text("180")
+    expect(page.locator("#queue button.danger")).to_have_count(0)
+    edit(repo, "heat and cold", "heat and frost")
+    expect(page.locator("#comparebar")).to_contain_text("Preview again")
+    expect(page.locator("#comparebar button.primary")).to_have_count(0)
+    page.get_by_role("button", name="Exit compare").click()
+    expect(page.locator("#doc")).to_contain_text("frost")
+    assert "132 burrows" in (repo / "paper.md").read_text()
+
+
+def test_narrow_toolbar_and_coverage_jump(repo, view):
+    rounds.start(repo)
+    edit(repo, "mackenzie2002", "missing2002")
+    page = view(width=390, height=844)
+    badge, next_btn = [page.locator(s).bounding_box() for s in ("#mode", "#prev")]
+    assert badge["x"] + badge["width"] <= next_btn["x"]
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.click("#morebtn")
+    page.click("#outlinebtn")
+    issue = page.locator("#coverage button").filter(has_text="missing2002")
+    expect(issue.first).to_be_visible()
+    issue.first.click()
+    expect(page.locator("#doc .flash").first).to_contain_text("imperfect detection")
+
+
+def test_hub_inbox_opens_a_live_decision_and_preflight_rechecks_unrelated_files(repo, view, tmp_path, monkeypatch):
+    monkeypatch.setenv("SCRIVMARK_CONFIG_DIR", str(tmp_path / "settings"))
+    hub.set_roots([str(tmp_path)])
+    marker = repo / "analysis.py"
+    marker.write_text("n = 100\n")
+    git(repo, "add", marker.name)
+    git(repo, "commit", "-qm", "Calculation")
+    rounds.start(repo)
+    edit(repo, "120 burrows", "132 burrows")
+    page = view(home=True)
+    page.locator(".inbox-row").get_by_text("Review edits", exact=True).click()
+    expect(page.locator("#pop")).to_contain_text("132")
+    page.keyboard.press("Escape")
+    page.locator("#hint").get_by_text("Return review…").click()
+    confirm = page.locator("#pf-body button.primary")
+    expect(confirm).to_be_enabled()
+    marker.write_text("n = 175\n")
+    confirm.click()
+    refresh = page.locator("#pf-body").get_by_text("Refresh preview")
+    expect(refresh.first).to_be_visible()
+    assert review.active(repo).status == "open"
+    refresh.first.click()
+    expect(page.locator("#pf-body")).to_contain_text("analysis.py · outside manuscript")
+    expect(confirm).to_be_enabled()
+
+
+def test_start_of_generated_citation_cannot_be_mistaken_for_source_digits(repo, view):
+    rounds.start(repo)
+    edit(repo, "heat and cold", "heat and cold since 2002")
+    page = view()
+    page.locator("#doc span.citation").first.evaluate("""citation => {
+      const walker = document.createTreeWalker(citation, NodeFilter.SHOW_TEXT);
+      for (let n; (n = walker.nextNode());) {
+        const i = n.data.indexOf('2002');
+        if (i < 0) continue;
+        const r = document.createRange();
+        r.setStart(n, i); r.setEnd(n, i + 4);
+        getSelection().removeAllRanges(); getSelection().addRange(r);
+        return;
+      }
+      throw Error('Citation year missing');
+    }""")
+    expect(page.locator("#tool")).to_be_visible()
+    page.click('#tool [data-act="ask"]')
+    page.fill("#pop textarea", "Is the citation correct?")
+    page.locator("#pop button.primary").click()
+    expect(page.locator("#margin")).to_contain_text("Is the citation correct?")
+    question, = review.asks(review.active(repo))
+    assert question["anchor"]["selection"]["rendered"] == "2002"
+    assert not question["anchor"]["selection"]["replaceable"]

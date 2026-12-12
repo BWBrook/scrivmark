@@ -10,6 +10,44 @@ scrivmark skill --install
 then restart any running viewer. `scrivmark doctor` says when a newer release
 is out, and `scrivmark --version` shows which one you have.
 
+## Unreleased
+
+- Open different papers in different Hub tabs. Each paper has a separate
+  address, local drafts and reading view. The inbox shows the current turn,
+  recent activity and a link to the next item. The narrow toolbar keeps the
+  manuscript and role in view.
+- **Keep edit** clears a reviewer's redline while preserving the proposal for
+  the author. **Accept** records the author's decision. Live edits have stable
+  identities and include modified bibliographies. Original and Compare show
+  read-only items. A change elsewhere retires the old decision popup.
+- Return, Respond, Close and Abandon preview the affected paths and destination.
+  The browser confirms the inspected Git state. In the CLI use `--dry-run`
+  followed by `--confirm TOKEN`. Check files outside the manuscript before
+  including them. Interrupted publication can resume only with matching work.
+  A queued GitHub merge stays pending until the target contains the review.
+- Import checks file types and destinations and can merge an offline copy
+  against its starting revision (`--from-ref`). It saves replaced local files
+  when importing into an open review.
+- Decisions keep numeric literals and paired markup together. Wording requires
+  an exact, balanced selection. Whole-file reversals check for later edits.
+  Rejection preserves CRLF. Long runs of similar paragraphs retain individual
+  edits where alignment is clear. Bulk decisions write each file once.
+- Historical comparisons use each revision's bibliography, style and figures.
+  Standalone comparisons embed local figures. The viewer shows abstracts,
+  structured author names and source coverage, separates detached sections
+  and expands included LaTeX in the context of each root document.
+- Answered questions, including dismissed ones, are visible at handover and in
+  summaries. `answer` honours `SCRIVMARK_AGENT`. The agent guide describes
+  changes to CLI JSON, selection confidence and confirmation.
+- Repair a broken manifest with a backup, choose file order and bibliographies
+  during setup, and open a tutorial without replacing an existing folder.
+  Desktop shortcuts verify the running Hub address.
+
+Before updating, finish or copy any unsent text in the old viewer. Old browser
+drafts keyed only by round cannot be safely assigned to a paper. Previously
+kept live edits may appear pending again. The source and frozen decisions
+are unchanged.
+
 ## 0.13.0 (4 December 2026)
 
 Zero-terminal browser workflow, MS Word "Review" parity, Compare Documents &

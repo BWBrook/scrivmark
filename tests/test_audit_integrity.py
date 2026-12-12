@@ -130,7 +130,9 @@ def test_rejecting_script_content_preserves_original_executable_mode(ms, monkeyp
     git(ms, 'commit', '-qm', 'Manuscript build script')
     rounds.start(ms)
     script.write_text('#!/bin/sh\nexit 1\n')
-    rid = rounds.return_round(ms, push=False)['round']
+    pf = rounds.preflight(ms, push=False)
+    assert 'build.sh' in pf['outside']
+    rid = rounds.return_round(ms, push=False, confirmation=pf['confirmation'])['round']
     monkeypatch.setenv('SCRIVMARK_AS', 'Audit Author')
     rounds.open_round(ms, rid)
     rv = review.active(ms)
@@ -243,7 +245,8 @@ def test_return_retry_repairs_a_failed_record_commit_and_tags(ms):
     for which in ("base", "returned"):
         assert git(ms, "rev-parse", f"scrivmark/{rv.id}/{which}^{{commit}}").strip() == head[which]
     again = git(ms, "rev-parse", "HEAD")
-    rounds.return_round(ms, push=False)
+    with pytest.raises(ScrivError, match="already returned"):
+        rounds.return_round(ms, push=False)
     assert git(ms, "rev-parse", "HEAD") == again
 
 

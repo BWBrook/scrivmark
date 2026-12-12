@@ -7,13 +7,14 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import tomllib
 from importlib.resources import files as pkg_files
 from pathlib import Path
 
 from . import config, gitutil, record, review, rounds
 from .errors import ScrivError
-from .state import atomic_write, ensure_ignored, read_json
+from .state import atomic_write, ensure_ignored, read_json, revision, transaction
 
 CONFIG_DIR = Path.home() / ".config" / "scrivmark"
 SKIP_DIRS = {
@@ -64,21 +65,26 @@ def save_store(store: dict) -> None:
     atomic_write(p, json.dumps(store, indent=2, ensure_ascii=False))
 
 
+_store_lock = threading.Lock()
+
+
 def remember(repo: Path) -> None:
     resolved = str(repo.resolve())
-    st = load_store()
-    st["recent"] = [resolved] + [p for p in st["recent"] if p != resolved][:29]
-    st["last"] = resolved
-    save_store(st)
+    with _store_lock:
+        st = load_store()
+        st["recent"] = [resolved] + [p for p in st["recent"] if p != resolved][:29]
+        st["last"] = resolved
+        save_store(st)
 
 
 def forget(path_str: str) -> None:
     resolved = str(Path(path_str).expanduser().resolve())
-    st = load_store()
-    st["recent"] = [p for p in st["recent"] if p != resolved]
-    if st.get("last") == resolved:
-        st["last"] = None
-    save_store(st)
+    with _store_lock:
+        st = load_store()
+        st["recent"] = [p for p in st["recent"] if p != resolved]
+        if st.get("last") == resolved:
+            st["last"] = None
+        save_store(st)
 
 
 def set_roots(roots: list[str]) -> list[str]:
@@ -87,9 +93,10 @@ def set_roots(roots: list[str]) -> list[str]:
         p = Path(raw).expanduser().resolve()
         if p.is_dir() and str(p) not in clean:
             clean.append(str(p))
-    st = load_store()
-    st["roots"] = clean
-    save_store(st)
+    with _store_lock:
+        st = load_store()
+        st["roots"] = clean
+        save_store(st)
     return clean
 
 
@@ -145,6 +152,71 @@ def _has_prose_candidates(p: Path) -> bool:
     return False
 
 
+def _attention(p: Path, rec: dict, checked_out: bool) -> dict:
+    rnd = rec["round"]
+    rv = review.Review(p, rec, config.load(p))
+    role = review.acting(rec)
+    me = review.me(p)
+    waiting = review.other_side(rec, me)
+    turn = (rnd.get(role) or {}).get("name") if role else None
+    news = review.news(rv)
+    threads = [t["id"] for t in rec["threads"] if t["status"] == "open"]
+    if checked_out and rv.status == "open":
+        pending = [c["key"] for c in review.live_changes(rv) if c["state"] == "pending"]
+    elif rv.status == "returned":
+        pending = ([c["id"] for c in review.changes(rv) if c["state"] == "pending"] if checked_out else
+                   [c["id"] for c in rec["changes"] if not c["decision"]])
+    else:
+        pending = []
+    new = [c["change"] for c in news["contested"]] + [m["thread"] for m in news["messages"]]
+    new += [c["change"] for c in news["decisions"]]
+    drafts = read_json(p / ".scrivmark" / rv.id / "drafts.json", []) if rv.status == "open" and checked_out else []
+    actions = [d["id"] for d in drafts] + pending + threads
+    targets = [] if waiting else list(dict.fromkeys(actions + new))
+    remote = gitutil.has_remote(p)
+    return {
+        "id": rv.id, "status": rv.status, "role": role, "holder": turn or role,
+        "mine": bool(role and me and not waiting and (not turn or me == turn)), "checked_out": checked_out,
+        "author_branch": rnd.get("author_branch"), "reviewer": rnd["reviewer"]["name"],
+        "pending": len(pending) if checked_out or rv.status != "open" else None,
+        "threads": len(threads), "drafts": len(drafts),
+        "replies": sum(not m["new_thread"] for m in news["messages"]),
+        "comments": sum(m["new_thread"] for m in news["messages"]),
+        "decisions": len(news["decisions"]), "contested": len(news["contested"]),
+        "resolved": len(news["resolved"]), "targets": targets,
+        "action": ("Open round" if not checked_out else
+                   ("Check for updates" if remote else "View round") if waiting else
+                   "Review drafts" if drafts else "Review edits" if pending and rv.status == "open" else
+                   "Decide changes" if pending else "Review threads" if threads else
+                   {"open": "Return review", "returned": "Review handover", "responded": "Sign off"}.get(rv.status, "Read")),
+        "freshness": "Local copy · remote not checked" if remote else "Local only",
+    }
+
+
+def _inbox(p: Path, branch: str | None) -> list[dict]:
+    refs = gitutil.git(p, "for-each-ref", "--sort=-committerdate", "--format=%(refname)",
+                       "refs/heads/review/", "refs/remotes/origin/review/").splitlines()
+    found = {}
+    for ref in sorted(refs, key=lambda r: (r != f"refs/heads/{branch}", r.startswith("refs/remotes/"))):
+        rid = ref.split("/review/", 1)[1]
+        if rid in found:
+            continue
+        checked_out = branch == review.BRANCH_PREFIX + rid
+        if checked_out:
+            rec = record.load(p, rid)
+        else:
+            if (p / record.REVIEWS / f"{rid}.json").is_file():
+                if read_json(p / record.REVIEWS / f"{rid}.json", {}).get("round", {}).get("status") == "closed":
+                    continue
+            text = gitutil.show(p, ref, f"{record.REVIEWS}/{rid}.json")
+            if not text:
+                continue
+            rec = record.validate(json.loads(text))
+        if rec["round"]["status"] != "closed" and rec["round"]["id"] == rid:
+            found[rid] = _attention(p, rec, checked_out)
+    return list(found.values())
+
+
 def summarize_repo(p: Path, recent_set: set[str]) -> dict:
     resolved = str(p.resolve())
     cfg_path = p / config.CONFIG
@@ -158,24 +230,16 @@ def summarize_repo(p: Path, recent_set: set[str]) -> dict:
                 title = str(m["title"])
             if isinstance(m.get("files"), list):
                 ms_files = [str(x) for x in m["files"]]
-        except (OSError, tomllib.TOMLDecodeError):
+        except (OSError, ValueError, AttributeError):
             pass
     branch = _fast_branch(p)
-    active_round = None
-    if branch and branch.startswith(review.BRANCH_PREFIX):
-        rid = branch[len(review.BRANCH_PREFIX):]
-        rpath = p / record.REVIEWS / f"{rid}.json"
-        if rpath.is_file():
-            try:
-                rnd = json.loads(rpath.read_text()).get("round", {})
-                active_round = {
-                    "id": rnd.get("id", rid),
-                    "status": rnd.get("status", "open"),
-                    "author_branch": rnd.get("author_branch"),
-                    "reviewer": (rnd.get("reviewer") or {}).get("name"),
-                }
-            except (OSError, ValueError):
-                active_round = {"id": rid, "status": "open"}
+    inbox, problem = [], None
+    if initialized:
+        try:
+            inbox = _inbox(p, branch)
+        except (ScrivError, OSError, ValueError, KeyError, TypeError) as e:
+            problem = str(e)
+    active_round = next((r for r in inbox if r["checked_out"]), None)
     reviews_dir = p / record.REVIEWS
     rounds_count = len(list(reviews_dir.glob("*.json"))) if reviews_dir.is_dir() else 0
     mtime = 0.0
@@ -192,7 +256,7 @@ def summarize_repo(p: Path, recent_set: set[str]) -> dict:
         "initialized": initialized,
         "files": ms_files,
         "branch": branch,
-        "active_round": active_round,
+        "active_round": active_round, "inbox": inbox, "problem": problem,
         "rounds_count": rounds_count,
         "recent": resolved in recent_set,
         "has_prose": initialized or _has_prose_candidates(p),
@@ -307,23 +371,75 @@ def browse(dir_str: str | None = None) -> dict:
 
 def detect_project(path_str: str) -> dict:
     repo = resolve_repo(path_str)
-    info = rounds.init(repo, write=False)
-    all_prose = sorted(
-        str(p.relative_to(repo))
-        for p in repo.rglob("*")
-        if p.is_file()
-        and p.suffix.lower() in PROSE_EXTS
-        and p.name not in config.SKIP
-        and not config._skip(p.relative_to(repo))
-    )
-    return {**info, "path": str(repo), "name": repo.name, "candidates": all_prose[:100]}
+    cfg = repo / config.CONFIG
+    if cfg.exists():
+        try:
+            text = cfg.read_bytes()
+            config.load_text(repo, text.decode())
+        except UnicodeDecodeError as e:
+            raise ScrivError(f"{cfg} must be UTF-8. Repair its encoding in your editor.") from e
+        except ScrivError as e:
+            from .state import revision_of
+
+            return {"manifest": text.decode(), "manifest_rev": revision_of({config.CONFIG: text}),
+                    "error": str(e), "path": str(repo)}
+        raise ScrivError(f"{config.CONFIG} already exists. Reload the manuscript.")
+    found = config.from_rounds(repo) or config.detect(repo)
+    candidates, bibs = [], []
+    for path in repo.rglob("*"):
+        if config._skip(path.relative_to(repo)) or path.name in config.SKIP or not path.is_file():
+            continue
+        rel = path.relative_to(repo).as_posix()
+        if path.suffix.lower() in PROSE_EXTS:
+            candidates.append(rel)
+        if path.suffix.lower() in (".bib", ".bibtex", ".biblatex"):
+            bibs.append(rel)
+    return {**found, "path": str(repo), "name": repo.name, "candidates": sorted(candidates),
+            "bib_candidates": sorted(bibs), "manifest_rev": revision(repo, [config.CONFIG])}
 
 
-def init_project(path_str: str, files: list[str] | None = None) -> dict:
+def init_project(path_str: str, files: list[str] | None = None, bibliography: list[str] | None = None,
+                 manifest: str | None = None, manifest_rev: str | None = None) -> dict:
     repo = resolve_repo(path_str)
-    info = rounds.init(repo, files=files or None, write=True)
+    cfg = repo / config.CONFIG
+    backup = None
+    with transaction(repo, manifest_rev, [config.CONFIG]) as writes:
+        if cfg.exists():
+            if not manifest_rev or not isinstance(manifest, str):
+                raise ScrivError(f"{config.CONFIG} already exists. Repair the original text instead.")
+            try:
+                config.load(repo)
+            except ScrivError:
+                pass
+            else:
+                raise ScrivError(f"{config.CONFIG} is already valid. Reload the manuscript.")
+            backup = f".scrivmark/_/{config.CONFIG}.{manifest_rev}.bak"
+            writes[backup] = cfg.read_bytes()
+            text = manifest
+        else:
+            if manifest is not None:
+                raise ScrivError("The original configuration disappeared. Reload before setting up.")
+            found = config.from_rounds(repo) or config.detect(repo)
+            if bibliography is None:
+                bibliography = found["bibliography"]
+            if not isinstance(bibliography, list):
+                raise ScrivError("Choose a list of bibliography files.")
+            chosen = files if files is not None else found["files"]
+            if found.get("text") and chosen == found["files"] and bibliography == found["bibliography"]:
+                text = found["text"]
+            else:
+                text = config.manifest_text(chosen, bibliography, found["csl"])
+        ms = config.load_text(repo, text)
+        for rel in ms.sources + ([ms.csl] if ms.csl else []):
+            if not (repo / rel).is_file():
+                raise ScrivError(f"Missing manuscript dependency: {rel}")
+        if len(ms.sources) != len(set(ms.sources)):
+            raise ScrivError("Select each file only once.")
+        ensure_ignored(repo)
+        writes[config.CONFIG] = text
     remember(repo)
-    return {**info, "path": str(repo), "name": repo.name}
+    return {"files": ms.files, "bibliography": ms.bibliography, "path": str(repo),
+            "name": repo.name, "written": True, "backup": backup}
 
 
 def create_tutorial(target: Path) -> Path:
@@ -346,9 +462,12 @@ def open_tutorial() -> Path:
     """Return (creating if needed) the persistent practice tutorial repo for the Hub."""
     base = Path(os.environ.get("SCRIVMARK_DATA_DIR") or (Path.home() / ".local" / "share" / "scrivmark"))
     target = base / "tutorial"
+    index = 1
+    while target.is_symlink() or (target.exists() and not (target / ".git").is_dir()
+                                  and (not target.is_dir() or any(target.iterdir()))):
+        index += 1
+        target = base / f"tutorial-{index}"
     if not (target / ".git").exists():
-        if target.exists():
-            shutil.rmtree(target)
         target.parent.mkdir(parents=True, exist_ok=True)
         create_tutorial(target)
     remember(target)

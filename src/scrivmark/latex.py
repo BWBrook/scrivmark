@@ -319,12 +319,12 @@ def mark(kind: str, body: str, cid: str | None, nonce: str) -> str:
     return f"\\textcolor{{scrv{kind}-{nonce}-{cid or ''}}}{{{body}}}"
 
 
-def resolve_input(root: Path, parent: str, name: str) -> str | None:
+def resolve_input(root: Path, parent: str, name: str, document: str | None = None) -> str | None:
     """The repository file an \\input{name} in `parent` reads, as LaTeX finds it
     from the document's directory or the repository root."""
     base = root.resolve()
     name = name.strip()
-    for d in ((base / parent).parent, base):
+    for d in dict.fromkeys(((base / (document or parent)).parent, (base / parent).parent, base)):
         cand = (d / (name if name.endswith(".tex") else name + ".tex")).resolve()
         if cand.is_file() and base in cand.parents:
             return str(cand.relative_to(base))
@@ -389,25 +389,31 @@ def detect(root: Path, skip) -> dict | None:
     files: list[str] = []
     bibs: list[str] = []
 
-    def visit(p: Path, text: str, depth: int = 0) -> None:
+    seen = set()
+
+    def visit(p: Path, text: str, document: str, depth: int = 0) -> None:
         rel = str(p.relative_to(root))
-        if rel in files or depth > 8:
+        if (document, rel) in seen or depth > 8:
             return
-        files.append(rel)
+        seen.add((document, rel))
+        if rel not in files:
+            files.append(rel)
         body = "\n".join(code_part(x) for x in text.splitlines())
         for m in BIBLIO.finditer(body):
             for name in m.group(1).split(","):
                 name = name.strip()
-                cand = (p.parent / (name if name.endswith(".bib") else name + ".bib")).resolve()
-                if cand.is_file() and root.resolve() in cand.parents:
-                    b = str(cand.relative_to(root.resolve()))
-                    if b not in bibs:
-                        bibs.append(b)
+                for d in dict.fromkeys(((root / document).parent, p.parent, root)):
+                    cand = (d / (name if name.endswith(".bib") else name + ".bib")).resolve()
+                    if cand.is_file() and root.resolve() in cand.parents:
+                        b = str(cand.relative_to(root.resolve()))
+                        if b not in bibs:
+                            bibs.append(b)
+                        break
         for name in inputs(text):
-            child = resolve_input(root, rel, name)
+            child = resolve_input(root, rel, name, document)
             if child:
-                visit(root / child, (root / child).read_text(errors="replace"), depth + 1)
+                visit(root / child, (root / child).read_text(errors="replace"), document, depth + 1)
 
     for p, text in roots:
-        visit(p, text)
+        visit(p, text, str(p.relative_to(root)))
     return {"files": files, "bibliography": bibs}

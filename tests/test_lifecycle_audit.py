@@ -73,7 +73,9 @@ def test_sign_off_refuses_hand_edits_but_keeps_contested_text(repo, monkeypatch)
 def test_a_rejected_deletion_comes_back_and_is_committed(repo, monkeypatch):
     rounds.start(repo)
     git(repo, "rm", "-q", "figures/burrows.svg")
-    rid = rounds.return_round(repo, push=False)["round"]
+    pf = rounds.preflight(repo, push=False)
+    assert "figures/burrows.svg" in pf["outside"]
+    rid = rounds.return_round(repo, push=False, confirmation=pf["confirmation"])["round"]
     agents(monkeypatch)
     rounds.open_round(repo, rid)
     rv = review.active(repo)

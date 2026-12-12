@@ -1,16 +1,18 @@
 """Round lifecycle: start, return, open, close, over plain git, with GitHub
 pull requests when `gh` is available."""
 
+import hashlib
+import json
 import shutil
 import subprocess
 from datetime import date
 from pathlib import Path
 
 from . import config, gitutil, record, review
-from .errors import ScrivError
+from .errors import ScrivError, StaleRevision
 from .review import (BRANCH_PREFIX, Review, active, archive_asks, catalogue, drafts, is_managed, locate,
                      rebase_anchors, require_turn, signoff_edits, threads, undecide)
-from .state import ensure_ignored, transaction
+from .state import LOCAL, atomic_write, ensure_ignored, local_dir, read_json, revision, transaction
 
 TAG = "scrivmark/{id}/{which}"
 
@@ -25,8 +27,10 @@ def _require_clean(root: Path, what: str) -> None:
 def _new_id(root: Path, initials: str) -> str:
     stem = f"{date.today().isoformat()}-{initials.lower()}"
     rid, n = stem, 1
-    while gitutil.ok(root, "rev-parse", "--verify", f"refs/heads/{BRANCH_PREFIX}{rid}") or record.path(root, rid).exists() \
-            or gitutil.ok(root, "rev-parse", "--verify", "-q", f"refs/tags/{TAG.format(id=rid, which='abandoned')}"):
+    refs = set(gitutil.git(root, "for-each-ref", "--format=%(refname)").splitlines())
+    while (f"refs/heads/{BRANCH_PREFIX}{rid}" in refs or f"refs/remotes/origin/{BRANCH_PREFIX}{rid}" in refs
+           or record.path(root, rid).exists() or any(f"refs/tags/scrivmark/{rid}/{t}" in refs
+                                                    for t in ("abandoned", "base", "returned"))):
         n += 1
         rid = f"{stem}-{n}"
     return rid
@@ -41,9 +45,8 @@ def _commit(root: Path, message: str, paths: list[str]) -> bool:
     return True
 
 
-def _commit_work(root: Path, message: str) -> bool:
-    """Commit changes to tracked files; refuse if untracked files are lying
-    around, so nothing unintended joins the review."""
+def _commit_work(root: Path, message: str, snapshot: dict) -> None:
+    """Stage the inspected blobs, never a later save made by another program."""
     stray = [p for p in gitutil.untracked(root) if not is_managed(p)]
     if stray:
         listing = "\n  ".join(stray[:10])
@@ -51,11 +54,16 @@ def _commit_work(root: Path, message: str) -> bool:
             "These new files are not part of the repository yet:\n  " + listing +
             "\nRun `git add <file>` for any that belong to the manuscript, and delete or ignore the rest."
         )
-    gitutil.git(root, "add", "-u")
-    if gitutil.ok(root, "diff", "--cached", "--quiet"):
-        return False
-    gitutil.git(root, "commit", "-q", "-m", message)
-    return True
+    tree = snapshot["tree"]
+    if (gitutil.rev(root, "HEAD") != snapshot["head"] or _working_tree(root) != tree
+            or gitutil.git(root, "write-tree").strip() != snapshot["index"]):
+        raise StaleRevision("Files or staging changed after preflight. Check the round again.")
+    if tree != snapshot["index"]:
+        gitutil.git(root, "read-tree", tree)
+    if tree != gitutil.git(root, "rev-parse", "HEAD^{tree}").strip():
+        gitutil.git(root, "commit", "-q", "-m", message)
+    if (gitutil.git(root, "rev-parse", "HEAD^{tree}").strip() != tree or not gitutil.ok(root, "diff", "--quiet", "HEAD")):
+        raise StaleRevision("The tree changed during the commit. Inspect the changes before continuing.")
 
 
 def _gh() -> bool:
@@ -124,30 +132,58 @@ def _restore_config(root: Path, ref: str) -> None:
     ensure_ignored(root)
 
 
-def start(root: Path, author_branch: str | None = None, statement: str | None = None,
-          reviewer: config.Identity | None = None) -> Review:
-    ms = config.load(root)
-    _require_clean(root, "start a review")
-    config.acting_as(root, None)
-    tracked = set(gitutil.git(root, "ls-files", "-z", "--", *ms.sources).split("\0"))
-    untracked = [f for f in ms.sources if f not in tracked]
-    if untracked:
-        raise ScrivError(f"These sources are not tracked by git, so edits to them would not be recorded: "
-                         f"{', '.join(untracked)}. Commit them (or stop ignoring them) first.")
-    me = reviewer or config.identity()
-    branch = author_branch or gitutil.current_branch(root)
+def start_base(root: Path, author_branch: str | None = None) -> tuple[str, str, config.Manuscript]:
+    """Validate the selected author's tree, even when a different branch is checked out."""
+    current = gitutil.current_branch(root)
+    branch = author_branch or current
     if branch == "HEAD" or not gitutil.ok(root, "rev-parse", "--verify", "-q", f"refs/heads/{branch}"):
         raise ScrivError(f"{branch!r} is not a local branch, so the reviewed work would have nowhere to merge. "
                          "Check out the author's branch (or name it with --author-branch) first.")
     if branch.startswith(BRANCH_PREFIX):
         raise ScrivError(f"{branch} is already a review branch; check out the author's branch first.")
+    base = gitutil.rev(root, f"refs/heads/{branch}")
+    if base != _author_tip(root, branch):
+        raise ScrivError(f"{branch} is behind origin/{branch}. Switch to {branch} and fetch before starting a review.")
+    if current == branch:
+        ms = config.load(root)
+    else:
+        manifest = gitutil.show(root, base, config.CONFIG)
+        if manifest is not None:
+            ms = config.load_text(root, manifest)
+        elif current.startswith(BRANCH_PREFIX) and active(root).rec["round"]["author_branch"] == branch:
+            ms = config.load(root)
+        else:
+            raise ScrivError(f"No {config.CONFIG} on {branch}. Switch to that branch and run `scrivmark init` first.")
+    paths = [*ms.sources, *([ms.csl] if ms.csl else [])]
+    entries = gitutil.git(root, "--literal-pathspecs", "ls-tree", "-z", base, "--", *paths)
+    tracked = {e.split("\t", 1)[1] for e in entries.split("\0") if e.startswith("100")}
+    missing = [p for p in paths if p not in tracked]
+    if missing:
+        raise ScrivError(f"These sources are not tracked by git as regular files on {branch}: "
+                         f"{', '.join(missing)}. Commit them on that branch first.")
+    return branch, base, ms
+
+
+def start(root: Path, author_branch: str | None = None, statement: str | None = None,
+          reviewer: config.Identity | None = None, *, expect_base: str | None = None) -> Review:
+    with transaction(root):
+        return _start(root, author_branch, statement, reviewer, expect_base)
+
+
+def _start(root: Path, author_branch: str | None, statement: str | None, reviewer: config.Identity | None,
+           expect_base: str | None = None) -> Review:
+    _require_clean(root, "start a review")
+    branch, base, ms = start_base(root, author_branch)
+    if expect_base is not None and expect_base != base:
+        raise StaleRevision(f"{branch} changed after the preview. Compare the documents again.")
+    me = reviewer or config.identity()
     cur_branch = gitutil.current_branch(root)
     cur_tip = gitutil.rev(root, "HEAD") if cur_branch.startswith(BRANCH_PREFIX) else None
-    base = gitutil.rev(root, f"refs/heads/{branch}")
     rid = _new_id(root, me.initials)
     gitutil.git(root, "checkout", "-q", "-b", f"{BRANCH_PREFIX}{rid}", base)
     if cur_tip:
         _restore_config(root, cur_tip)
+    config.acting_as(root, None)
     stmt = statement or config.default_statement(me)
     rec = record.blank(rid, {"name": me.name, "initials": me.initials}, branch, base, stmt)
     record.save(root, rec)
@@ -159,8 +195,14 @@ def start(root: Path, author_branch: str | None = None, statement: str | None = 
 
 def request(root: Path, reviewer_name: str, reviewer_initials: str, github_user: str | None = None,
             author_branch: str | None = None) -> Review:
-    rv = start(root, author_branch=author_branch, reviewer=config.Identity(reviewer_name, reviewer_initials),
-               statement=f"Review requested from {reviewer_name}.")
+    with transaction(root):
+        return _request(root, reviewer_name, reviewer_initials, github_user, author_branch)
+
+
+def _request(root: Path, reviewer_name: str, reviewer_initials: str, github_user: str | None,
+             author_branch: str | None) -> Review:
+    rv = _start(root, author_branch, f"Review requested from {reviewer_name}.",
+                config.Identity(reviewer_name, reviewer_initials))
     if gitutil.has_remote(root):
         gitutil.git(root, "push", "-q", "-u", "origin", f"{BRANCH_PREFIX}{rv.id}")
         if github_user and _gh() and _on_github(root):
@@ -176,7 +218,7 @@ def request(root: Path, reviewer_name: str, reviewer_initials: str, github_user:
     return rv
 
 
-def abandon(root: Path, force: bool = False) -> dict:
+def abandon(root: Path, force: bool = False, *, confirmation: str | None = None) -> dict:
     """Give up a round that has not been returned, and go back to the author
     branch. Its last state is committed and tagged scrivmark/<id>/abandoned,
     so nothing is lost; kept comments or edits need `force`."""
@@ -187,14 +229,14 @@ def abandon(root: Path, force: bool = False) -> dict:
                              "them a round nobody finishes. Close it instead (`scrivmark close --force` is recorded).")
         require_turn(rv)
         rnd = rv.rec["round"]
-        edited = sorted({e[1] for e in gitutil.name_status(root, rnd["base"], _working_tree(root))
+        snapshot = _confirm(rv, "abandon", confirmation, force=force)
+        edited = sorted({e[1] for e in gitutil.name_status(root, rnd["base"], snapshot["tree"])
                          if not is_managed(e[1])})
         kept, left = len(rv.rec["threads"]), len(drafts(rv))
         if (kept or edited) and not force:
             raise ScrivError(f"Round {rv.id} holds {kept} kept comment(s) and edits to {len(edited)} file(s). "
                              "`scrivmark abandon --force` sets them aside (tagged, so git can bring them back).")
-        _commit_work(root, f"scrivmark: abandon review round {rv.id}")
-        _commit(root, f"scrivmark: abandon review round {rv.id}", [rv.record_rel])
+        _commit_work(root, f"scrivmark: abandon review round {rv.id}", snapshot)
         tag = TAG.format(id=rv.id, which="abandoned")
         tip = gitutil.rev(root, "HEAD")
         if not gitutil.ok(root, "rev-parse", "--verify", "-q", f"refs/tags/{tag}"):
@@ -209,34 +251,117 @@ def abandon(root: Path, force: bool = False) -> dict:
             "on_origin": gitutil.ok(root, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{BRANCH_PREFIX}{rv.id}")}
 
 
-def return_round(root: Path, push: bool = True, statement: str | None = None, agent: str | None = None) -> dict:
+def _transition_file(rv: Review) -> Path:
+    return local_dir(rv.root, rv.id) / "transition.json"
+
+
+def _local_revision(rv: Review) -> str:
+    return revision(rv.root, [rv.drafts_rel, rv.asks_rel, rv.accepted_rel, rv.reverted_rel])
+
+
+def _record_transition(rv: Review, step: str, message: str) -> None:
+    """Keep a receipt through the final record commit, tags, merge and publication.
+    A round phase alone is never evidence that a previous attempt failed."""
+    root = rv.root
+    parent = gitutil.rev(root, "HEAD")
+    payload = record.dumps(rv.rec)
+    blob = gitutil.git(root, "hash-object", "-w", "--stdin", "--path", rv.record_rel, input=payload).strip()
+    _, tree = _index_trees(root, record_change=(rv.record_rel, blob))
+    receipt = {"step": step, "source": parent, "tree": tree, "message": message,
+               "record": hashlib.sha256(payload.encode()).hexdigest(), "local": _local_revision(rv)}
+    if not gitutil.ok(root, "diff", "--quiet", "HEAD") or not gitutil.ok(root, "diff", "--cached", "--quiet"):
+        raise StaleRevision("Files changed while preparing the handover. Check the round again.")
+    atomic_write(_transition_file(rv), json.dumps(receipt))
+    record.save(root, rv.rec)
+    _finish_record(rv, receipt)
+
+
+def _check_receipt(rv: Review, receipt: dict, tree: str) -> None:
+    root = rv.root
+    branch = f"{BRANCH_PREFIX}{rv.id}"
+    review_tip = gitutil.rev(root, f"refs/heads/{branch}")
+    current = gitutil.current_branch(root)
+    on_merge = (receipt["step"] == "close" and current == rv.rec["round"]["author_branch"]
+                and gitutil.rev(root, "HEAD") == receipt.get("merged"))
+    if ("commit" not in receipt and review_tip != receipt["source"]
+            and gitutil.git(root, "show", "-s", "--format=%P", review_tip).strip() == receipt["source"]
+            and gitutil.git(root, "rev-parse", f"{review_tip}^{{tree}}").strip() == receipt["tree"]):
+        # An interruption between committing the metadata and saving the new tip.
+        receipt["commit"] = review_tip
+    if (tree != receipt["tree"] or _local_revision(rv) != receipt["local"]
+            or hashlib.sha256(record.dumps(rv.rec).encode()).hexdigest() != receipt["record"]
+            or (current != branch and not on_merge)
+            or review_tip != receipt.get("commit", receipt["source"])):
+        raise ScrivError("There is later work on this round. Cannot retry an earlier handover with different "
+                         "files, history or decisions. Inspect the current round first.")
+
+
+def _finish_record(rv: Review, receipt: dict) -> None:
+    if "commit" not in receipt:
+        _commit(rv.root, receipt["message"], [rv.record_rel])
+        commit = gitutil.rev(rv.root, "HEAD")
+        if (gitutil.git(rv.root, "rev-parse", "HEAD^{tree}").strip() != receipt["tree"]
+                or gitutil.git(rv.root, "show", "-s", "--format=%P", "HEAD").strip() != receipt["source"]):
+            raise ScrivError("The commit differs from the intended handover. Check the branch before publishing.")
+        receipt["commit"] = commit
+    atomic_write(_transition_file(rv), json.dumps(receipt))
+
+
+def retry_step(root: Path, round_id: str) -> str | None:
+    """Which interrupted action, if any, can still be resumed in this checkout?"""
+    receipt = read_json(root / LOCAL / round_id / "transition.json", None)
+    if not receipt:
+        return None
+    try:
+        _check_receipt(active(root, round_id), receipt, _working_tree(root))
+    except ScrivError:
+        return None
+    return receipt["step"]
+
+
+def _retry(rv: Review, step: str, snapshot: dict) -> None:
+    receipt = read_json(_transition_file(rv), None)
+    if not receipt or receipt["step"] != step:
+        raise ScrivError(f"This round is already {rv.status}. There is no interrupted {step} to retry.")
+    _check_receipt(rv, receipt, snapshot["tree"])
+    _finish_record(rv, receipt)
+
+
+def return_round(root: Path, push: bool = True, statement: str | None = None, agent: str | None = None, *,
+                 confirmation: str | None = None) -> dict:
     """Return a round, or finish publishing one already returned. From a round
     the authors have responded to, send it back to them."""
     with transaction(root):
         rv = active(root)
-        sending_back = rv.status == "responded"
-        if sending_back:
+        snapshot = _confirm(rv, "return", confirmation, push=push, statement=statement, agent=agent)
+        if rv.status == "responded":
             require_turn(rv)
             if statement is not None:
                 raise ScrivError("The statement was set when the round was first returned.")
+            _refuse_signoff_edits(rv)
+            _commit_work(root, f"scrivmark: contested changes for {rv.id}", snapshot)
             info = _hand_over(root, rv, "author", agent)
-    if sending_back:
-        return _publish_handover(root, info, push)
-    with transaction(root):
-        rv = active(root)
-        if rv.status == "returned" and statement is not None:
-            raise ScrivError("This round is already returned; its statement can no longer change.")
-        if rv.status == "returned":
-            _seal_return(root, rv)
-            info = {"round": rv.id, "returned": rv.rec["round"]["returned"], "changes": len(rv.rec["changes"]),
-                    "threads": len(rv.rec["threads"]), "orphans": [], "resumed": True}
+        elif rv.status == "returned":
+            if statement is not None and statement.strip() != rv.rec["round"]["statement"]:
+                raise ScrivError("This round is already returned; its statement can no longer change.")
+            _retry(rv, "return", snapshot)
+            if len(rv.rec["round"].get("handovers", [])) > 1:
+                info = _handover_info(rv, "author")
+            else:
+                _seal_return(root, rv)
+                info = {"round": rv.id, "returned": rv.rec["round"]["returned"], "changes": len(rv.rec["changes"]),
+                        "threads": len(rv.rec["threads"]), "orphans": []}
+            info["resumed"] = True
         else:
-            info = _return_locked(root, statement, agent)
-    return _publish_return(root, info, push)
+            info = _return_locked(rv, statement, agent, snapshot)
+        result = (_publish_handover if info.get("to") else _publish_return)(root, info, push)
+        if not result.get("pr_error"):
+            _transition_file(rv).unlink()
+        return result
 
 
-def _return_locked(root: Path, statement: str | None = None, agent: str | None = None) -> dict:
-    rv = active(root)
+def _return_locked(rv: Review, statement: str | None, agent: str | None, snapshot: dict) -> dict:
+    root = rv.root
     if rv.status != "open":
         raise ScrivError(f"Round {rv.id} is {rv.status}, not open.")
     require_turn(rv)
@@ -245,7 +370,7 @@ def _return_locked(root: Path, statement: str | None = None, agent: str | None =
     left = drafts(rv)
     if left:
         raise ScrivError(f"{len(left)} draft comment(s) still need keeping or dropping before you return the round.")
-    _commit_work(root, f"scrivmark: reviewer edits for {rv.id}")
+    _commit_work(root, f"scrivmark: reviewer edits for {rv.id}", snapshot)
     returned = gitutil.rev(root, "HEAD")
     rv.rec["changes"] = catalogue(root, rv.ms, rv.rec["round"]["base"], returned)
     orphans = rebase_anchors(rv, returned)
@@ -257,18 +382,14 @@ def _return_locked(root: Path, statement: str | None = None, agent: str | None =
     if statement is not None:
         rv.rec["round"]["statement"] = statement.strip()
     archive_asks(rv)
-    record.save(root, rv.rec)
+    _record_transition(rv, "return", f"scrivmark: return review round {rv.id}")
     _seal_return(root, rv)
     return {"round": rv.id, "returned": returned, "changes": len(rv.rec["changes"]),
             "threads": len(rv.rec["threads"]), "orphans": orphans, "pushed": False, "pr": False}
 
 
 def _seal_return(root: Path, rv: Review) -> None:
-    """The local half of a return, safe to repeat: the returned record is
-    committed and both snapshot tags name the commits it records. A retry after
-    a failure part-way finishes it without recomputing anything."""
-    if rv.record_rel in gitutil.dirty_paths(root):
-        _commit(root, f"scrivmark: return review round {rv.id}", [rv.record_rel])
+    """Ensure both immutable snapshot tags name exactly the recorded commits."""
     for which in ("base", "returned"):
         tag, sha = TAG.format(id=rv.id, which=which), rv.rec["round"][which]
         if gitutil.ok(root, "rev-parse", "--verify", "-q", f"refs/tags/{tag}"):
@@ -279,30 +400,29 @@ def _seal_return(root: Path, rv: Review) -> None:
             gitutil.git(root, "tag", tag, sha)
 
 
-def respond(root: Path, push: bool = True, agent: str | None = None) -> dict:
+def respond(root: Path, push: bool = True, agent: str | None = None, *, confirmation: str | None = None) -> dict:
     """The authors hand the round back to the reviewer to sign off: every
     change decided, their replies made, their own edits committed."""
-    from .review import changes as list_changes
-
     with transaction(root):
         rv = active(root)
-        if rv.status == "responded" and (rv.rec["round"].get("handovers") or [{}])[-1].get("to") == "reviewer":
-            if rv.record_rel in gitutil.dirty_paths(root):
-                _commit(root, f"scrivmark: {rv.id} back to the reviewer", [rv.record_rel])
+        snapshot = _confirm(rv, "respond", confirmation, push=push, agent=agent)
+        if rv.status == "responded":
+            _retry(rv, "respond", snapshot)
             info = _handover_info(rv, "reviewer")
-            return _publish_handover(root, info, push)
-        if rv.status != "returned":
+            info["resumed"] = True
+        elif rv.status == "returned":
+            require_turn(rv)
+            _check_decisions(rv, closing=False)
+            _commit_work(root, f"scrivmark: author responses for {rv.id}", snapshot)
+            integrated = integrate(rv, snapshot["target_commit"])
+            if integrated["merged"] or integrated["invalidated"]:
+                _check_decisions(rv, closing=False)
+            info = _hand_over(root, rv, "reviewer", agent)
+        else:
             raise ScrivError(f"Round {rv.id} is {rv.status}; the authors respond to a returned round.")
-        require_turn(rv)
-        _commit_work(root, f"scrivmark: author responses for {rv.id}")
-        _require_clean(root, "bring in the latest author branch")
-        integrate(rv)
-        rv.reload()
-        pending = [c["id"] for c in list_changes(rv) if c["state"] == "pending"]
-        if pending:
-            raise ScrivError(f"{len(pending)} change(s) still need accepting or rejecting first: {', '.join(pending)}")
-        info = _hand_over(root, rv, "reviewer", agent)
-    return _publish_handover(root, info, push)
+        result = _publish_handover(root, info, push)
+        _transition_file(rv).unlink()
+        return result
 
 
 def _hand_over(root: Path, rv: Review, to: str, agent: str | None) -> dict:
@@ -310,9 +430,7 @@ def _hand_over(root: Path, rv: Review, to: str, agent: str | None) -> dict:
 
     rnd = rv.rec["round"]
     by = rnd["author"]["initials"] if to == "reviewer" and rnd["author"] else rnd["reviewer"]["initials"]
-    if to == "author":
-        _refuse_signoff_edits(rv)
-    _commit_work(root, f"scrivmark: {'author responses' if to == 'reviewer' else 'contested changes'} for {rv.id}")
+    rnd.pop("signoff_integration", None)
     head = gitutil.rev(root, "HEAD")
     rebase_anchors(rv, head, snapshots_only=True)
     at = record.now()
@@ -322,9 +440,8 @@ def _hand_over(root: Path, rv: Review, to: str, agent: str | None) -> dict:
     if to == "reviewer":
         rnd["responded_at"] = at
     archive_asks(rv)
-    record.save(root, rv.rec)
-    _commit(root, f"scrivmark: {rv.id} {'back to the reviewer' if to == 'reviewer' else 'back to the authors'}",
-            [rv.record_rel])
+    _record_transition(rv, "respond" if to == "reviewer" else "return",
+                       f"scrivmark: {rv.id} {'back to the reviewer' if to == 'reviewer' else 'back to the authors'}")
     return _handover_info(rv, to)
 
 
@@ -348,13 +465,34 @@ def _handover_info(rv: Review, to: str) -> dict:
             "open_threads": [t["id"] for t in ts if t["status"] == "open"]}
 
 
+def _verified_receipt(rv: Review) -> dict:
+    receipt = read_json(_transition_file(rv), None)
+    if not receipt or not receipt.get("commit"):
+        raise ScrivError("Missing handover commit. Check the round before publishing.")
+    _check_receipt(rv, receipt, _working_tree(rv.root))
+    return receipt
+
+
+def _push_review(rv: Review, receipt: dict, *, tags: bool = False) -> None:
+    root = rv.root
+    branch = f"{BRANCH_PREFIX}{rv.id}"
+    refs = [f"{receipt['commit']}:refs/heads/{branch}"]
+    if tags:
+        refs.extend(f"{rv.rec['round'][w]}:refs/tags/{TAG.format(id=rv.id, which=w)}"
+                    for w in ("base", "returned"))
+    gitutil.git(root, "push", "-q", *(["--atomic"] if tags else []), "origin", *refs)
+    _check_receipt(rv, receipt, _working_tree(root))
+    if gitutil.ok(root, "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{branch}"):
+        gitutil.git(root, "branch", "-q", "--set-upstream-to", f"origin/{branch}", branch)
+
+
 def _publish_handover(root: Path, info: dict, push: bool) -> dict:
-    rv = active(root)
+    rv = active(root, info["round"])
     branch = f"{BRANCH_PREFIX}{rv.id}"
     out = dict(info, pushed=False, pr=False)
     if not (push and gitutil.has_remote(root)):
         return out
-    gitutil.git(root, "push", "-q", "-u", "origin", branch)
+    _push_review(rv, _verified_receipt(rv))
     out["pushed"] = True
     if _gh() and _on_github(root) and _run(root, "gh", "pr", "view", branch):
         d = info["decided"]
@@ -372,14 +510,12 @@ def _run(root: Path, *cmd: str) -> bool:
 
 
 def _publish_return(root: Path, info: dict, push: bool) -> dict:
-    rv = active(root)
+    rv = active(root, info["round"])
     branch = f"{BRANCH_PREFIX}{rv.id}"
     out = dict(info, pushed=False, pr=False, pr_error=None)
     if not (push and gitutil.has_remote(root)):
         return out
-    tags = [TAG.format(id=rv.id, which=w) for w in ("base", "returned")]
-    gitutil.git(root, "push", "-q", "-u", "origin", branch)
-    gitutil.git(root, "push", "-q", "-f", "origin", *tags)
+    _push_review(rv, _verified_receipt(rv), tags=True)
     out["pushed"] = True
     if _gh() and _on_github(root):
         body = (
@@ -398,26 +534,51 @@ def _publish_return(root: Path, info: dict, push: bool) -> dict:
     return out
 
 
+def branch_status(root: Path, branch: str) -> dict:
+    """Local and last-fetched tips. This does not assert origin is still at that tip."""
+    refs = [f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"]
+    tips = dict(line.split(" ", 1) for line in gitutil.git(
+        root, "for-each-ref", "--format=%(refname) %(objectname)", *refs).splitlines())
+    local, remote = (tips.get(ref) for ref in refs)
+    if local is None:
+        state = "remote-only" if remote else "missing"
+    elif not remote:
+        state = "local-only"
+    elif remote == local:
+        state = "current"
+    elif gitutil.ok(root, "merge-base", "--is-ancestor", local, remote):
+        state = "behind"
+    elif gitutil.ok(root, "merge-base", "--is-ancestor", remote, local):
+        state = "ahead"
+    else:
+        state = "diverged"
+    return {"branch": branch, "local": local, "remote": remote, "state": state}
+
+
 def _author_tip(root: Path, branch: str) -> str:
-    local = gitutil.rev(root, branch)
-    remote = f"origin/{branch}"
-    if gitutil.has_remote(root) and gitutil.ok(root, "rev-parse", "--verify", remote):
-        r = gitutil.rev(root, remote)
-        if gitutil.ok(root, "merge-base", "--is-ancestor", local, r):
-            return r
-    return local
+    refs = branch_status(root, branch)
+    if not refs["local"]:
+        raise ScrivError(f"Author branch {branch} does not exist locally. Fetch and open this round again.")
+    if refs["state"] == "diverged":
+        raise ScrivError(f"{branch} and origin/{branch} have diverged. Reconcile the author branch with git first.")
+    return refs["remote"] if refs["state"] == "behind" else refs["local"]
 
 
-def integrate(rv: Review) -> dict:
+def integrate(rv: Review, expect_tip: str | None = None) -> dict:
     """Bring in the author branch if it has moved (merging it, or noting a merge
     already completed by hand), then clear decisions on accepted changes that
     the merge disturbed."""
     rnd = rv.rec["round"]
     tip = _author_tip(rv.root, rnd["author_branch"])
+    if expect_tip is not None and tip != expect_tip:
+        raise StaleRevision("The author branch moved after preflight. Check the round again.")
     if tip == rnd["integrated"]:
         return {"merged": False, "invalidated": []}
     merged = False
     if not gitutil.ok(rv.root, "merge-base", "--is-ancestor", tip, "HEAD"):
+        if rv.status == "responded" and not gitutil.ok(rv.root, "merge-tree", "--write-tree", "HEAD", tip):
+            raise ScrivError("The author branch cannot merge cleanly during sign-off. Return the round so "
+                             "the authors can resolve the changes.")
         proc = subprocess.run(["git", "merge", "--no-edit", "-q", tip], cwd=rv.root, capture_output=True, text=True)
         if proc.returncode != 0:
             raise ScrivError(
@@ -432,6 +593,8 @@ def integrate(rv: Review) -> dict:
             undecide(c)
             invalidated.append(c["id"])
     rv.rec["round"]["integrated"] = tip
+    if rv.status == "responded" and merged:
+        rv.rec["round"]["signoff_integration"] = gitutil.rev(rv.root, "HEAD")
     record.save(rv.root, rv.rec)
     _commit(rv.root, f"scrivmark: record integrated author branch for {rv.id}", [rv.record_rel])
     return {"merged": merged, "invalidated": invalidated}
@@ -443,9 +606,14 @@ def open_round(root: Path, round_id: str, claim: bool = False) -> dict:
     author, and newer author-branch work is merged in); the other side only
     looks, and nothing is committed. `claim` takes the authors' part even as
     the reviewer, for one person playing both sides."""
+    with transaction(root):
+        return _open_round(root, round_id, claim)
+
+
+def _open_round(root: Path, round_id: str, claim: bool) -> dict:
     branch = f"{BRANCH_PREFIX}{round_id}"
     if gitutil.has_remote(root):
-        gitutil.git(root, "fetch", "-q", "--tags", "origin", check=False)
+        gitutil.git(root, "fetch", "-q", "--tags", "origin")
     if gitutil.current_branch(root) != branch:
         _require_clean(root, "open a round")
         _yield_config(root, branch if gitutil.ok(root, "rev-parse", "--verify", f"refs/heads/{branch}")
@@ -463,69 +631,129 @@ def open_round(root: Path, round_id: str, claim: bool = False) -> dict:
         proc = subprocess.run(["git", "merge", "-q", "--ff-only", remote], cwd=root, capture_output=True, text=True)
         if proc.returncode != 0:
             raise ScrivError(f"The round here and on origin have diverged; settle it with git first.\n{proc.stderr}")
-    with transaction(root):
-        rv = active(root)
-        result = {"round": rv.id, "status": rv.status, "merged": False, "invalidated": [],
-                  "waiting": review.other_side(rv.rec, review.me(root)) and not claim}
-        if rv.status == "returned" and not result["waiting"]:
-            if rv.rec["round"]["author"] is None:
-                me = config.identity(root)
-                rv.rec["round"]["author"] = {"name": me.name, "initials": me.initials}
-                record.save(root, rv.rec)
-                _commit(root, f"scrivmark: {me.initials} opens review round {rv.id}", [rv.record_rel])
-            _require_clean(root, "bring in the latest author branch")
-            result.update(integrate(rv))
+    rv = active(root)
+    target = rv.rec["round"]["author_branch"]
+    if branch_status(root, target)["state"] == "remote-only":
+        gitutil.git(root, "branch", "-q", "--track", target, f"refs/remotes/origin/{target}")
+    result = {"round": rv.id, "status": rv.status, "merged": False, "invalidated": [],
+              "waiting": review.other_side(rv.rec, review.me(root)) and not claim}
+    if rv.status == "returned" and not result["waiting"]:
+        _author_tip(root, target)
+        if rv.rec["round"]["author"] is None:
+            me = config.identity(root)
+            rv.rec["round"]["author"] = {"name": me.name, "initials": me.initials}
+            record.save(root, rv.rec)
+            _commit(root, f"scrivmark: {me.initials} opens review round {rv.id}", [rv.record_rel])
+        _require_clean(root, "bring in the latest author branch")
+        result.update(integrate(rv))
     return result
 
 
-def close_round(root: Path, force: bool = False, push: bool = True, round_id: str | None = None) -> dict:
+def close_round(root: Path, force: bool = False, push: bool = True, round_id: str | None = None, *,
+                confirmation: str | None = None) -> dict:
     """Close a returned round and merge it. Rerun after any failure, from the
     round branch or (naming the round) from the author branch, to finish."""
     with transaction(root):
         rv = active(root, round_id)
-        if rv.status == "closed":
-            if rv.record_rel in gitutil.dirty_paths(root):
-                _commit(root, f"scrivmark: close review round {rv.id}", [rv.record_rel])
-            info = {"round": rv.id, "forced": bool(rv.rec["round"].get("forced")), "invalidated": []}
-        elif rv.status in ("returned", "responded"):
+        if rv.status in ("returned", "responded"):
             require_turn(rv)
-            info = _close_record(root, rv, force)
-        else:
+            if rv.status == "responded":
+                _refuse_signoff_edits(rv)
+            _check_decisions(rv, closing=True, force=force)
+        elif rv.status != "closed":
             raise ScrivError(f"Round {rv.id} is {rv.status}; only a returned round can be closed.")
-    rv = active(root, rv.id)
-    info["merged_into"] = _merge_closed(root, rv, push)
-    info["decisions"] = {k: sum(1 for c in rv.rec["changes"] if c["decision"] == k)
-                         for k in ("accepted", "rejected", "superseded")}
-    return info
+        if push and gitutil.has_remote(root):
+            gitutil.git(root, "fetch", "-q", "origin")
+        snapshot = _confirm(rv, "close", confirmation, push=push, force=force)
+        if rv.status == "closed":
+            _retry(rv, "close", snapshot)
+            info = {"round": rv.id, "forced": bool(rv.rec["round"].get("forced")), "invalidated": [], "resumed": True}
+        else:
+            info = _close_record(root, rv, force, snapshot)
+        info["merged_into"] = _merge_closed(root, rv, push)
+        info["decisions"] = {k: sum(1 for c in rv.rec["changes"] if c["decision"] == k)
+                             for k in ("accepted", "rejected", "superseded")}
+        _transition_file(rv).unlink()
+        return info
 
 
-def _close_record(root: Path, rv: Review, force: bool) -> dict:
-    from .review import changes as list_changes
-
-    if rv.status == "responded":
-        _refuse_signoff_edits(rv)
-    _commit_work(root, f"scrivmark: {'author responses' if rv.status == 'returned' else 'contested changes'} for {rv.id}")
-    integration = integrate(rv)
-    cs = list_changes(rv)
+def _check_decisions(rv: Review, *, closing: bool, force: bool = False) -> tuple[list[dict], bool]:
+    cs = review.changes(rv)
     pending = [c["id"] for c in cs if c["state"] == "pending"]
-    open_threads = [t["id"] for t in threads(rv) if t["status"] == "open"]
+    open_threads = [t["id"] for t in rv.rec["threads"] if closing and t["status"] == "open"]
     if (pending or open_threads) and not force:
         parts = []
         if pending:
             parts.append(f"{len(pending)} change(s) still need accepting or rejecting: {', '.join(pending)}")
         if open_threads:
             parts.append(f"{len(open_threads)} comment thread(s) are still open: {', '.join(open_threads)}")
+        if not closing:
+            raise ScrivError("\n".join(parts))
         raise ScrivError("Not ready to close.\n" + "\n".join(parts) + "\nUse --force to close anyway (recorded).")
+    return cs, bool(pending or open_threads)
+
+
+def _close_record(root: Path, rv: Review, force: bool, snapshot: dict) -> dict:
+    label = "author responses" if rv.status == "returned" else "contested changes"
+    _commit_work(root, f"scrivmark: {label} for {rv.id}", snapshot)
+    integration = integrate(rv, snapshot["target_commit"])
+    cs, forced = _check_decisions(rv, closing=True, force=force)
     for c, live in zip(rv.rec["changes"], cs):
         if not c["decision"] and live["state"] == "superseded":
             c["decision"] = "superseded"
     rv.rec["round"].update({"status": "closed", "closed": record.now()})
-    if force and (pending or open_threads):
+    if forced:
         rv.rec["round"]["forced"] = True
     archive_asks(rv)
-    record.save(root, rv.rec)
-    _commit(root, f"scrivmark: close review round {rv.id}", [rv.record_rel])
+    _record_transition(rv, "close", f"scrivmark: close review round {rv.id}")
     return {"round": rv.id, "forced": bool(rv.rec["round"].get("forced")), "invalidated": integration["invalidated"]}
+
+
+def _merge_pr(rv: Review, receipt: dict) -> bool:
+    root, branch = rv.root, f"{BRANCH_PREFIX}{rv.id}"
+    target, head = rv.rec["round"]["author_branch"], receipt["commit"]
+    proc = subprocess.run(["gh", "pr", "list", "--head", branch, "--state", "open", "--json",
+                           "number,baseRefName,headRefName,headRefOid,isCrossRepository"],
+                          cwd=root, capture_output=True, text=True)
+    if proc.returncode:
+        raise ScrivError(f"Cannot verify the GitHub pull request. Retry closing after checking GitHub.\n{proc.stderr}")
+    try:
+        matches = json.loads(proc.stdout)
+    except ValueError:
+        raise ScrivError("Cannot verify the GitHub pull request. Check GitHub and retry closing.") from None
+    if matches == [] and not receipt.get("pr"):
+        return False
+    pr = matches[0] if isinstance(matches, list) and len(matches) == 1 else {}
+    if (not isinstance(pr, dict) or not isinstance(pr.get("number"), int)
+            or pr.get("isCrossRepository") is not False or pr.get("baseRefName") != target
+            or pr.get("headRefName") != branch or pr.get("headRefOid") != head
+            or receipt.get("pr", pr["number"]) != pr["number"]):
+        raise ScrivError(f"Expected one open GitHub pull request from {branch} at {head[:10]} into {target}. "
+                         "Check the pull request and retry closing.")
+    receipt["pr"] = pr["number"]
+    atomic_write(_transition_file(rv), json.dumps(receipt))
+    number = str(pr["number"])
+    _run(root, "gh", "pr", "ready", number)
+    proc = subprocess.run(["gh", "pr", "merge", number, "--merge", "--match-head-commit", head],
+                          cwd=root, capture_output=True, text=True)
+    if proc.returncode:
+        raise ScrivError(f"GitHub refused the merge. Fix the cause, then run `scrivmark close` again.\n{proc.stderr}")
+    return True
+
+
+def _finish_remote_merge(rv: Review, receipt: dict) -> None:
+    root, target = rv.root, rv.rec["round"]["author_branch"]
+    remote_ref = f"refs/remotes/origin/{target}"
+    gitutil.git(root, "fetch", "-q", "origin", f"refs/heads/{target}:{remote_ref}")
+    tip = gitutil.rev(root, remote_ref)
+    if not gitutil.ok(root, "merge-base", "--is-ancestor", receipt["commit"], tip):
+        raise ScrivError(f"origin/{target} does not yet contain the closed round. The merge may be queued. "
+                         "Check GitHub and retry `scrivmark close` when the merge is complete.")
+    if not gitutil.ok(root, "merge-base", "--is-ancestor", f"refs/heads/{target}", tip):
+        raise ScrivError(f"Cannot fast-forward {target} to the published merge. Reconcile the branches first.")
+    _check_receipt(rv, receipt, _working_tree(root))
+    gitutil.git(root, "checkout", "-q", target)
+    gitutil.git(root, "merge", "-q", "--ff-only", tip)
 
 
 def _merge_closed(root: Path, rv: Review, push: bool) -> str:
@@ -533,36 +761,39 @@ def _merge_closed(root: Path, rv: Review, push: bool) -> str:
     checks whether it has already happened, so a rerun finishes the job."""
     target = rv.rec["round"]["author_branch"]
     branch = f"{BRANCH_PREFIX}{rv.id}"
-    head = gitutil.rev(root, branch)
+    receipt = _verified_receipt(rv)
+    head = receipt["commit"]
+    target_ref = f"refs/heads/{target}"
     remote = push and gitutil.has_remote(root)
-    if not gitutil.ok(root, "merge-base", "--is-ancestor", head, target):
+    if remote and gitutil.ok(root, "merge-base", "--is-ancestor", head, f"refs/remotes/origin/{target}"):
+        _finish_remote_merge(rv, receipt)
+        return target
+    if not gitutil.ok(root, "merge-base", "--is-ancestor", head, target_ref):
         tip = _author_tip(root, target)
         if tip != rv.rec["round"]["integrated"] and not gitutil.ok(root, "merge-base", "--is-ancestor", tip, head):
             raise ScrivError(f"{target} has moved since the round was closed. Merge {target} into {branch}, "
                              "then run `scrivmark close` again.")
         if remote:
-            gitutil.git(root, "push", "-q", "origin", branch)
-        if remote and _gh() and _on_github(root) and _run(root, "gh", "pr", "view", branch):
-            _run(root, "gh", "pr", "ready", branch)
-            proc = subprocess.run(["gh", "pr", "merge", branch, "--merge", "--match-head-commit", head],
-                                  cwd=root, capture_output=True, text=True)
-            if proc.returncode != 0:
-                raise ScrivError(f"GitHub refused the merge. Fix the cause, then run `scrivmark close` again.\n{proc.stderr}")
-            gitutil.git(root, "checkout", "-q", target)
-            gitutil.git(root, "pull", "-q", "--ff-only", "origin", target)
-        else:
-            gitutil.git(root, "checkout", "-q", target)
-            gitutil.git(root, "merge", "-q", "--no-ff", branch, "-m", f"Merge review round {rv.id}")
+            _push_review(rv, receipt)
+            if _gh() and _on_github(root) and _merge_pr(rv, receipt):
+                _finish_remote_merge(rv, receipt)
+                return target
+        if receipt.get("pr"):
+            raise ScrivError("A pull request is pending. Verify its merge on GitHub before retrying close.")
+        gitutil.git(root, "checkout", "-q", target)
+        gitutil.git(root, "merge", "-q", "--no-ff", head, "-m", f"Merge review round {rv.id}")
     elif gitutil.current_branch(root) != target:
         gitutil.git(root, "checkout", "-q", target)
     if remote:
-        published = gitutil.ok(root, "rev-parse", "--verify", f"origin/{target}") and \
-            gitutil.ok(root, "merge-base", "--is-ancestor", target, f"origin/{target}")
-        if not published:
-            proc = subprocess.run(["git", "push", "-q", "origin", target], cwd=root, capture_output=True, text=True)
-            if proc.returncode != 0:
-                raise ScrivError(f"Merged locally, but pushing {target} failed. Fix the cause, then run "
-                                 f"`scrivmark close {rv.id}` again.\n{proc.stderr}")
+        receipt.setdefault("merged", gitutil.rev(root, target_ref))
+        _check_receipt(rv, receipt, _working_tree(root))
+        atomic_write(_transition_file(rv), json.dumps(receipt))
+        proc = subprocess.run(["git", "push", "-q", "origin", f"{receipt['merged']}:{target_ref}"],
+                              cwd=root, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise ScrivError(f"Merged locally, but pushing {target} failed. Fix the cause, then run "
+                             f"`scrivmark close {rv.id}` again.\n{proc.stderr}")
+        _check_receipt(rv, receipt, _working_tree(root))
     return target
 
 
@@ -597,6 +828,11 @@ def branches(root: Path) -> list[str]:
 
 def checkout_branch(root: Path, branch: str) -> dict:
     """Switch to a local non-review branch cleanly (refuses with uncommitted work)."""
+    with transaction(root):
+        return _checkout_branch(root, branch)
+
+
+def _checkout_branch(root: Path, branch: str) -> dict:
     if branch.startswith(BRANCH_PREFIX) or not gitutil.ok(root, "rev-parse", "--verify", "-q", f"refs/heads/{branch}"):
         raise ScrivError(f"{branch!r} is not a local author branch.")
     cur = gitutil.current_branch(root)
@@ -611,22 +847,26 @@ def checkout_branch(root: Path, branch: str) -> dict:
 
 
 def fetch_round(root: Path) -> dict:
-    """Fetch from origin and fast-forward the active review branch if origin is ahead."""
-    if not gitutil.has_remote(root):
-        return {"fetched": False, "updated": False, "message": "No git remote named origin is configured."}
-    gitutil.git(root, "fetch", "-q", "--tags", "origin")
-    cur = gitutil.current_branch(root)
-    remote = f"origin/{cur}"
-    updated = False
-    if cur.startswith(BRANCH_PREFIX) and gitutil.ok(root, "rev-parse", "--verify", "-q", remote) \
-            and not gitutil.ok(root, "merge-base", "--is-ancestor", remote, "HEAD"):
-        _require_clean(root, "pull updates from origin")
-        proc = subprocess.run(["git", "merge", "-q", "--ff-only", remote], cwd=root, capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise ScrivError(f"This branch and {remote} have diverged; settle it with git first.\n{proc.stderr}")
-        updated = True
-    return {"fetched": True, "updated": updated,
-            "message": "Pulled updates from origin." if updated else "Fetched from origin; already up to date."}
+    """Fetch, fast-forward a clean current branch, and report the separate author tip."""
+    with transaction(root):
+        if not gitutil.has_remote(root):
+            return {"fetched": False, "updated": False, "message": "No git remote named origin is configured."}
+        gitutil.git(root, "fetch", "-q", "--tags", "origin")
+        cur = gitutil.current_branch(root)
+        refs = branch_status(root, cur)
+        updated = refs["state"] == "behind"
+        if updated:
+            _require_clean(root, "pull updates from origin")
+            gitutil.git(root, "merge", "-q", "--ff-only", refs["remote"])
+            refs = branch_status(root, cur)
+        message = f"Fast-forwarded {cur}." if updated else f"Fetched from origin. {cur} is {refs['state']}."
+        author = None
+        if cur.startswith(BRANCH_PREFIX):
+            author = branch_status(root, active(root).rec["round"]["author_branch"])
+            message += f" Author branch {author['branch']} is {author['state']}."
+        if "diverged" in (refs["state"], (author or {}).get("state")):
+            message += " Reconcile the divergent branches with git."
+        return {"fetched": True, "updated": updated, "current": refs, "author": author, "message": message}
 
 
 # ---------------------------------------------------------------- preview
@@ -636,10 +876,8 @@ def _check(kind: str, ok: bool, text: str, **extra) -> dict:
     return {"kind": kind, "ok": ok, "text": text, **extra}
 
 
-def _working_tree(root: Path) -> str:
-    """The tree `_commit_work` would commit (index plus tracked-file edits),
-    built in a throwaway copy of the index; no ref, file or index of the
-    repository changes (it adds loose objects, which git prunes)."""
+def _index_trees(root: Path, record_change: tuple[str, str] | None = None) -> tuple[str, str]:
+    """Original and prospective trees, built in a throwaway copy of the index."""
     import os
     import tempfile
 
@@ -647,25 +885,128 @@ def _working_tree(root: Path) -> str:
     with tempfile.TemporaryDirectory() as tmp:
         idx = Path(tmp) / "index"
         env = dict(os.environ, GIT_INDEX_FILE=str(idx))
-        steps = [["add", "-u"], ["write-tree"]]
-        if real.exists():
-            shutil.copy(real, idx)
-        else:
-            steps.insert(0, ["read-tree", "HEAD"])
-        for args in steps:
+
+        def run(*args: str) -> str:
             proc = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, env=env)
             if proc.returncode != 0:
                 raise ScrivError(f"git {' '.join(args)} failed:\n{proc.stderr.strip()}")
-        return proc.stdout.strip()
+            return proc.stdout.strip()
+
+        if real.exists() and record_change is None:
+            # Git rehashes same-size files as new as the index. A fresh mtime
+            # on the copy (or from write-tree) can hide a same-second edit.
+            shutil.copy2(real, idx)
+            stamp = idx.stat()
+            before = run("write-tree")
+            os.utime(idx, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        else:
+            run("read-tree", "HEAD")
+            before = run("write-tree")
+        if record_change:
+            path, blob = record_change
+            run("update-index", "--cacheinfo", "100644", blob, path)
+        else:
+            run("add", "-u")
+        return before, run("write-tree")
 
 
-def _publication(root: Path, rv: Review, branch: str) -> dict:
+def _working_tree(root: Path) -> str:
+    return _index_trees(root)[1]
+
+
+def _changed_paths(root: Path, before: str, after: str) -> list[str]:
+    if before == after:
+        return []
+    return gitutil._nul(gitutil.git(root, "diff", "--name-only", "--no-renames", "-z", before, after, "--"))
+
+
+def _snapshot(rv: Review, step: str, *, push: bool = True, force: bool = False,
+              statement: str | None = None, agent: str | None = None) -> dict:
+    root = rv.root
+    rnd = rv.rec["round"]
+    head = gitutil.rev(root, "HEAD")
+    index, tree = _index_trees(root)
+    paths = _changed_paths(root, head, tree)
+    partial = set(_changed_paths(root, head, index)) & set(_changed_paths(root, index, tree))
+    covered = {*rv.watched(), rv.ms.csl}
+    target_branch = rnd["author_branch"]
+    target = branch_status(root, target_branch)
+    tip = target["remote"] if target["state"] == "behind" else target["local"]
+    integrated = rnd.get("integrated") or rnd["base"]
+    history_only = []
+    if rv.status != "closed" and step != "abandon":
+        last = (rnd.get("handovers") or [{}])[-1].get("commit") or rnd.get("returned") or rnd["base"]
+        managed = {rv.record_rel, config.CONFIG, ".gitignore"}
+        committed = set(_changed_paths(root, last, head)) - managed
+        if committed and integrated != last:
+            committed.intersection_update(_changed_paths(root, integrated, head))
+        # Even files reverted before handover travel with the branch's history.
+        history = gitutil.git(root, "log", "--format=", "--name-only", "--no-renames", "-z",
+                              head, "--not", last, integrated, "--")
+        touched = set(gitutil._nul(history)) - managed
+        history_only = sorted(touched - committed - set(paths))
+        paths = sorted(committed.union(paths, touched))
+    target_paths = (_changed_paths(root, integrated, tip)
+                    if tip and rv.status != "closed" and step in ("respond", "close") else [])
+    review_branch = f"{BRANCH_PREFIX}{rv.id}"
+    destination = target_branch if step in ("close", "abandon") else review_branch
+    state = {"tree": tree, "head": head, "index": index, "paths": paths, "history_only": history_only,
+             "destination": destination,
+             "outside": sorted(set(paths) - covered), "partial": sorted(partial),
+             "target_branch": target_branch, "target_commit": tip, "target_paths": target_paths,
+             "target_status": target["state"]}
+    current = gitutil.current_branch(root)
+    if rv.status != "closed" and current != review_branch:
+        raise ScrivError(f"Open round {rv.id} before changing it.")
+    publishing = step != "abandon" and push and gitutil.has_remote(root)
+    remote = gitutil.git(root, "remote", "get-url", "--push", "origin").strip() if publishing else None
+    review_refs = branch_status(root, review_branch) if publishing else {}
+    state["review_status"] = review_refs.get("state")
+    identity = [str(root.resolve()), rv.id, rv.rev(), review.me(root), current,
+                step, state, target, review_refs, remote, force if step in ("close", "abandon") else False,
+                rnd["statement"] if statement is None else statement.strip(), agent]
+    state["confirmation"] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return state
+
+
+def _constraints(snapshot: dict, step: str) -> list[dict]:
+    issues = []
+    if snapshot["partial"]:
+        issues.append(_check("partial", False, "Staged and unstaged edits overlap. Finish staging or unstage "
+                             f"these files before continuing: {_ids(snapshot['partial'])}"))
+    if step in ("close", "respond", "abandon") and snapshot["target_commit"] is None:
+        issues.append(_check("target", False, f"Author branch {snapshot['target_branch']} is missing locally. "
+                             "Fetch and reopen the round first."))
+    if step in ("close", "respond") and snapshot["target_status"] == "diverged":
+        issues.append(_check("target", False, f"{snapshot['target_branch']} and its origin branch have diverged. "
+                             "Reconcile them with git first."))
+    if snapshot["review_status"] in ("behind", "diverged"):
+        issues.append(_check("review", False, "The review on origin contains work missing here. "
+                             "Fetch and reconcile the review before publishing."))
+    return issues
+
+
+def _confirm(rv: Review, step: str, confirmation: str | None, **options) -> dict:
+    snapshot = _snapshot(rv, step, **options)
+    if confirmation is not None and snapshot["confirmation"] != confirmation:
+        raise StaleRevision("The round, files, target or options changed after preflight. Check the round again.")
+    if issues := _constraints(snapshot, step):
+        raise ScrivError(issues[0]["text"])
+    if snapshot["outside"] and not confirmation:
+        raise ScrivError(f"These paths are outside the manuscript: {_ids(snapshot['outside'])}. "
+                         f"Inspect `scrivmark {step} --dry-run` and use --confirm with its confirmation "
+                         "to include them, or set them aside.")
+    return snapshot
+
+
+def _publication(rv: Review, push: bool) -> dict:
+    root, branch = rv.root, f"{BRANCH_PREFIX}{rv.id}"
     remote = gitutil.has_remote(root)
     on_github = remote and _on_github(root)
     pub = {"has_remote": bool(remote),
-           "remote": gitutil.git(root, "remote", "get-url", "origin").strip() if remote else None,
+           "remote": gitutil.git(root, "remote", "get-url", "--push", "origin").strip() if remote and push else None,
            "branch": branch, "github": bool(on_github), "gh": _gh(), "pr": None}
-    if on_github and pub["gh"]:
+    if push and on_github and pub["gh"]:
         try:
             pub["pr"] = subprocess.run(["gh", "pr", "view", branch], cwd=root, capture_output=True,
                                        timeout=20).returncode == 0
@@ -693,41 +1034,67 @@ def preflight(root: Path, round_id: str | None = None, statement: str | None = N
     "checks": [{kind, ok, text}], "blockers": [{kind, text, ...}],
     "notes": [...], "will": [...], ...} plus transition-specific fields."""
     rv = active(root, round_id)
-    rv.rec["round"]
     base = {"round": rv.id, "status": rv.status}
-    if rv.status == "closed":
+    retry = retry_step(root, rv.id)
+    resuming = bool(retry and (step == retry or step is None))
+    if rv.status == "closed" and not resuming:
         return {**base, "transition": None, "ready": False, "checks": [], "blockers": [],
                 "notes": ["closed"], "will": []}
-    if rv.status == "open" and step == "abandon":
-        out = _preflight_abandon(root, rv)
+    action = step or (retry if resuming else "return" if rv.status == "open" else "close")
+    snapshot = _snapshot(rv, action, push=push, force=force, statement=statement, agent=agent)
+    if resuming:
+        pub = _publication(rv, push)
+        out = {"transition": retry, "checks": [], "notes": [], "publication": pub,
+               "will": [f"Finish the interrupted {retry} with its original record and files",
+                        f"Push to origin ({pub['remote']})" if pub["remote"] else "Nothing is pushed"]}
+        if retry == "close":
+            out["decisions"] = {k: sum(c["decision"] == k for c in rv.rec["changes"])
+                                for k in ("accepted", "rejected", "superseded")}
+        if retry == "return" and statement is not None and statement.strip() != rv.rec["round"]["statement"]:
+            out["checks"].append(_check("statement", False, "The statement is fixed on the returned round."))
+    elif rv.status == "open" and step == "abandon":
+        out = _preflight_abandon(root, rv, snapshot["tree"])
         if force:
             for c in out["checks"]:
                 if not c["ok"] and c.get("forceable"):
                     c["ok"] = True
                     out["notes"].append(f"--force sets them aside anyway (tagged so git can recover them): {c['text']}")
     elif rv.status == "open":
-        out = _preflight_return(root, rv, statement, push, agent)
+        out = _preflight_return(root, rv, statement, push, agent, snapshot["tree"])
     elif rv.status == "returned" and step == "respond":
         out = _preflight_respond(root, rv, push)
     elif rv.status == "responded" and step == "return":
         out = _preflight_send_back(root, rv, push)
     else:
-        out = _preflight_close(root, rv, push)
+        out = _preflight_close(root, rv, push, snapshot)
         if force:
             for c in out["checks"]:
                 if not c["ok"] and c.get("forceable"):
                     c["ok"] = True
                     out["notes"].append(f"--force closes anyway, and the record says so: {c['text']}")
-    if review.other_side(rv.rec, review.me(root)):
+    if step is not None and step != out["transition"]:
+        out["checks"].append(_check("phase", False, f"Cannot {step} a {rv.status} round."))
+    if not resuming and review.other_side(rv.rec, review.me(root)):
         out["checks"].insert(0, _check("turn", False, "It is the other side's turn; this is read-only for you"))
+    out["checks"].extend(_constraints(snapshot, action))
+    out["resumed"] = resuming
+    out["asks"] = [] if action == "abandon" else review.answered_asks(rv)
+    if out["asks"]:
+        out["notes"].append(f"{len(out['asks'])} answered Ask(s), including dismissed exchanges, "
+                            "go into the review record.")
+    if snapshot["outside"]:
+        out["notes"].append("This includes changes outside the manuscript: " + ", ".join(snapshot["outside"]))
+    if snapshot["history_only"]:
+        out["notes"].append("These files changed only in intermediate commits and travel with the Git history: "
+                            + ", ".join(snapshot["history_only"]))
     out["blockers"] = [{k: v for k, v in c.items() if k != "ok"} for c in out["checks"] if not c["ok"]]
     out["ready"] = not out["blockers"]
-    return {**base, **out}
+    return {**base, **snapshot, **out}
 
 
-def _preflight_abandon(root: Path, rv: Review) -> dict:
+def _preflight_abandon(root: Path, rv: Review, tree: str) -> dict:
     rnd = rv.rec["round"]
-    edited = sorted({e[1] for e in gitutil.name_status(root, rnd["base"], _working_tree(root))
+    edited = sorted({e[1] for e in gitutil.name_status(root, rnd["base"], tree)
                      if not is_managed(e[1])})
     kept, left = len(rv.rec["threads"]), len(drafts(rv))
     checks = [
@@ -736,9 +1103,11 @@ def _preflight_abandon(root: Path, rv: Review) -> dict:
                if (kept or edited) else "No kept comments or manuscript edits",
                forceable=True, threads=kept, files=edited),
     ]
+    if stray := _stray(root):
+        checks.append(_check("untracked", False, f"Untracked files to set aside or add: {_ids(stray)}", files=stray))
     notes = []
     if left:
-        notes.append(f"{left} pending agent draft(s) will be discarded")
+        notes.append(f"{left} pending agent draft(s) stay local if the round is recovered")
     if gitutil.ok(root, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{BRANCH_PREFIX}{rv.id}"):
         notes.append(f"origin/{BRANCH_PREFIX}{rv.id} exists on origin and will not be deleted automatically")
     will = [
@@ -749,8 +1118,8 @@ def _preflight_abandon(root: Path, rv: Review) -> dict:
             "threads": kept, "drafts": left, "files": edited}
 
 
-def _preflight_return(root: Path, rv: Review, restated: str | None = None, push: bool = True,
-                      agent: str | None = None) -> dict:
+def _preflight_return(root: Path, rv: Review, restated: str | None, push: bool,
+                      agent: str | None, tree: str) -> dict:
     rnd = rv.rec["round"]
     ms = rv.ms
     checks, notes = [], []
@@ -769,7 +1138,6 @@ def _preflight_return(root: Path, rv: Review, restated: str | None = None, push:
     if unnamed := review.unnamed_agents(rv, statement, agent):
         notes.append(f"The statement does not name {', '.join(unnamed)}, who worked on this round. If it should, "
                      "add --statement '...' to restate it (it cannot change after the return)")
-    tree = _working_tree(root)
     entries = [e for e in gitutil.name_status(root, rnd["base"], tree) if not is_managed(e[1])]
     files = sorted({e[1] for e in entries})
     cs = catalogue(root, ms, rnd["base"], tree)
@@ -779,11 +1147,10 @@ def _preflight_return(root: Path, rv: Review, restated: str | None = None, push:
     if lost:
         notes.append(f"{len(lost)} comment(s) have lost their passage ({len(ambiguous)} ambiguous): {_ids(lost)}")
     if not cs:
-        notes.append("No edits will be recorded; only comments go back")
-    pub = _publication(root, rv, f"{BRANCH_PREFIX}{rv.id}")
-    if not push:
-        pub["remote"] = None
-    will = [f"Commit reviewer edits ({len(files)} file(s)) and record {len(cs)} change(s), {len(ts)} comment thread(s)",
+        notes.append("No manuscript edits will be recorded")
+    pub = _publication(rv, push)
+    will = [f"Commit reviewer edits ({len(files)} file(s)) to {pub['branch']} and record {len(cs)} change(s), "
+            f"{len(ts)} comment thread(s)",
             f"Tag scrivmark/{rv.id}/base and /returned"]
     if pub["remote"]:
         will.append(f"Push {pub['branch']} to origin ({pub['remote']})")
@@ -812,10 +1179,8 @@ def _preflight_send_back(root: Path, rv: Review, push: bool = True) -> dict:
     checks = [_check("signoff_edits", not edits, f"{len(edits)} file(s) edited by hand during sign-off, which would "
                      f"reach the authors untracked (`git restore` them): {_ids(edits)}" if edits
                      else "No untracked edits", files=edits)]
-    pub = _publication(root, rv, f"{BRANCH_PREFIX}{rv.id}")
-    if not push:
-        pub["remote"] = None
-    will = ["Hand the round back to the authors",
+    pub = _publication(rv, push)
+    will = [f"Hand {pub['branch']} back to the authors",
             f"Push to origin ({pub['remote']}) and note it on the pull request" if pub["remote"]
             else "Nothing is pushed" + (" (--no-push)" if not push else " (no remote)")]
     return {"transition": "return", "checks": checks, "notes": notes, "will": will, "pending": pending,
@@ -840,10 +1205,8 @@ def _preflight_respond(root: Path, rv: Review, push: bool = True) -> dict:
     uncommitted = [p for p in gitutil.dirty_paths(root) if not is_managed(p)]
     if uncommitted:
         notes.append(f"{len(uncommitted)} uncommitted edit(s) will be committed as author responses")
-    pub = _publication(root, rv, f"{BRANCH_PREFIX}{rv.id}")
-    if not push:
-        pub["remote"] = None
-    will = ["Commit your edits as author responses", "Bring in the author branch if it has moved",
+    pub = _publication(rv, push)
+    will = [f"Commit your edits as author responses on {pub['branch']}", "Bring in the author branch if it has moved",
             "Hand the round to the reviewer to sign off"]
     will.append(f"Push to origin ({pub['remote']}) and note it on the pull request" if pub["remote"]
                 else "Nothing is pushed" + (" (--no-push)" if not push else " (no remote)"))
@@ -851,7 +1214,7 @@ def _preflight_respond(root: Path, rv: Review, push: bool = True) -> dict:
             "open_threads": open_threads, "publication": pub}
 
 
-def _preflight_close(root: Path, rv: Review, push: bool = True) -> dict:
+def _preflight_close(root: Path, rv: Review, push: bool, snapshot: dict) -> dict:
     rnd = rv.rec["round"]
     from .review import changes as list_changes
     checks, notes = [], []
@@ -869,11 +1232,7 @@ def _preflight_close(root: Path, rv: Review, push: bool = True) -> dict:
                          f"{len(stray)} new file(s) not in git (`git add` or delete them): {_ids(stray)}" if stray
                          else "No stray untracked files", files=stray))
     target = rnd["author_branch"]
-    moved = False
-    if gitutil.ok(root, "rev-parse", "--verify", "-q", f"refs/heads/{target}"):
-        moved = _author_tip(root, target) != rnd["integrated"]
-    else:
-        notes.append(f"Author branch {target} does not exist locally")
+    moved = snapshot["target_commit"] is not None and snapshot["target_commit"] != rnd["integrated"]
     if moved:
         notes.append(f"{target} has moved since the round; closing merges it in first, and may undecide "
                      "accepted changes it disturbs (the counts above are before that merge)")
@@ -895,9 +1254,7 @@ def _preflight_close(root: Path, rv: Review, push: bool = True) -> dict:
         uncommitted = [p for p in gitutil.dirty_paths(root) if not is_managed(p)]
         if uncommitted:
             notes.append(f"{len(uncommitted)} uncommitted edit(s) will be committed as author responses")
-    pub = _publication(root, rv, f"{BRANCH_PREFIX}{rv.id}")
-    if not push:
-        pub["remote"] = None
+    pub = _publication(rv, push)
     will = ["Record the decisions and close the round",
             f"Merge {BRANCH_PREFIX}{rv.id} into {target}"]
     if pub["remote"]:

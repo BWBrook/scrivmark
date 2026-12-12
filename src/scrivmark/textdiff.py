@@ -42,6 +42,75 @@ def tokens(text: str, base: int = 0, tex: bool = False) -> list[Token]:
     return [Token(m.group(), base + m.start(), m.lastgroup) for m in rx.finditer(text)]
 
 
+POWER = r"(?:\^\{?[+−-]?\d+\}?|[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)"
+LITERAL = (r"[+−-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
+           rf"(?:[eE][+−-]?\d+|[ \t]*[×·][ \t]*10{POWER})?")
+UNIT = (r"(?:[fpnµμmcdhkMG]?(?:mol|Pa|Hz|J|W|N|L|g|m|s|V|A|K|pc|yr)|min|h|hr|ha|kcal|°[CF]|ppm|ppb)"
+        rf"(?:{POWER}|[−-]\d+)?(?!\w)")
+QUANTITY = rf"{LITERAL}(?:[ \t]*(?:\\?%|‰|{UNIT}(?:(?:[·/]|[ \t]+){UNIT})*))?"
+MEASUREMENT = re.compile(
+    rf"(?:(?:[<>!=]=|[<=>≤≥≠≈~])[ \t]*)?{QUANTITY}"
+    rf"(?:[ \t]*(?:–|—|-{{1,2}}|±|to\b)[ \t]*{QUANTITY})?"
+)
+
+
+def _diff_tokens(text: str, seg: Segment, tex: bool) -> list[Token]:
+    """Keep a measurement in one decision without splitting markup tokens."""
+    ts = tokens(text[seg.b0 : seg.b1], seg.b0, tex)
+    out, i = [], 0
+    while i < len(ts):
+        t = ts[i]
+        i += 1
+        m = MEASUREMENT.match(text, t.start, seg.b1) if t.kind in ("word", "punct") else None
+        if m and m.end() >= t.start + len(t.text):
+            j = i
+            while j < len(ts) and ts[j].start < m.end():
+                j += 1
+            last = ts[j - 1]
+            end = last.start + len(last.text)
+            if end == m.end() or last.kind == "word":
+                out.append(Token(text[t.start:end], t.start, "number"))
+                i = j
+                continue
+        out.append(t)
+    return out
+
+
+def pairs(src: str, tex: bool = False) -> list[tuple[int, int, str]]:
+    """Matched source delimiters, excluding literal, escaped and generated material."""
+    closing = {")": "(", "]": "[", "}": "{"}
+    opened: dict[str, list[int]] = {}
+    out = []
+    skip = -1
+    for t in tokens(src, tex=tex):
+        i, mark = t.start, t.text
+        if i < skip or t.kind not in ("punct", "word"):
+            continue
+        if not tex and mark == "\\":
+            skip = i + 2
+        elif mark in closing:
+            left = closing[mark]
+            if opened.get(left):
+                out.append((opened[left].pop(), i + 1, left))
+        elif mark in ("(", "[", "{"):
+            opened.setdefault(mark, []).append(i)
+        elif not tex and (mark in ("*", "~") or "_" in mark):
+            for run in re.finditer(r"_+|[*~]", mark):
+                a = i + run.start()
+                if a < skip:
+                    continue
+                b = i + run.end()
+                while b < len(src) and src[b] == src[a]:
+                    b += 1
+                skip = b
+                key = src[a:b]
+                if opened.get(key) and a and not src[a - 1].isspace():
+                    out.append((opened[key].pop(), b, key))
+                elif b < len(src) and not src[b].isspace():
+                    opened.setdefault(key, []).append(a)
+    return out
+
+
 @dataclass
 class Unit:
     type: str  # text | block | move
@@ -106,8 +175,7 @@ def _slide(ops: list[tuple], ot: list[Token], nt: list[Token]) -> list[tuple]:
 
 
 def _token_hunks(old: str, new: str, oseg: Segment, nseg: Segment, tex: bool = False) -> list[Unit]:
-    ot = tokens(old[oseg.b0 : oseg.b1], oseg.b0, tex)
-    nt = tokens(new[nseg.b0 : nseg.b1], nseg.b0, tex)
+    ot, nt = _diff_tokens(old, oseg, tex), _diff_tokens(new, nseg, tex)
     sm = SequenceMatcher(None, [_key(t) for t in ot], [_key(t) for t in nt], autojunk=False)
     ops = _slide(sm.get_opcodes(), ot, nt)
     rewritten = _rewritten(ops, ot, nt, by_line=oseg.kind in ("list", "table"))
@@ -142,7 +210,27 @@ def _token_hunks(old: str, new: str, oseg: Segment, nseg: Segment, tex: bool = F
             n0 = n1 = nt[j1].start
         if old[o0:o1].strip() or new[n0:n1].strip():
             units.append(Unit("text", (o0, o1), (n0, n1), old[o0:o1], new[n0:n1]))
-    return units
+    if len(units) < 2:
+        return units
+
+    def boundaries(text, seg, offsets):
+        points = list(offsets)
+        contexts = [[] for _ in points]
+        for a, b, mark in pairs(text[seg.b0:seg.b1], tex):
+            for i in range(bisect_right(points, a + seg.b0), bisect_right(points, b + seg.b0 - 1)):
+                contexts[i].append(mark)
+        return contexts
+
+    old_ctx = boundaries(old, oseg, (u.old[1] for u in units))
+    new_ctx = boundaries(new, nseg, (u.new[1] for u in units))
+    out, start = [], 0
+    for k, u in enumerate(units):
+        if k + 1 < len(units) and old_ctx[k] != new_ctx[k]:
+            continue
+        o, n = (units[start].old[0], u.old[1]), (units[start].new[0], u.new[1])
+        out.append(Unit("text", o, n, old[slice(*o)], new[slice(*n)]))
+        start = k + 1
+    return out
 
 
 def _words(ts: list[Token]) -> int:
@@ -230,6 +318,44 @@ def _reflow(one: list[str], first: list[str], second: list[str]) -> float:
     return sm.ratio()
 
 
+def _long_pairs(old: list[list[str]], new: list[list[str]]) -> list[tuple[int, int]]:
+    """Pair similar paragraphs identified by words unique to the same two rows.
+    Use only increasing matches, leaving moves and ambiguous intervals to _match."""
+    def unique(rows):
+        index = {}
+        for i, ws in enumerate(rows):
+            for w in set(ws):
+                index[w] = None if w in index else i
+        return index
+
+    a, b = unique(old), unique(new)
+    candidates = [[] for _ in old]
+    reverse = [set() for _ in new]
+    for word, i in a.items():
+        j = b.get(word)
+        if i is not None and j is not None:
+            candidates[i].append(j)
+            reverse[j].add(i)
+    # The longest increasing sequence keeps a paragraph moved from first to
+    # last from displacing every good match in between.
+    ends, rows, previous = [], [], {}
+    for i, js in enumerate(candidates):
+        if not js or min(js) != max(js):
+            continue
+        j = js[0]
+        if len(reverse[j]) > 1 or _ratio(old[i], new[j]) < REFLOW:
+            continue
+        k = bisect_right(ends, j)
+        previous[i] = rows[k - 1] if k else None
+        ends[k:k + 1], rows[k:k + 1] = [j], [i]
+    out = []
+    i = rows[-1] if rows else None
+    while i is not None:
+        out.append((i, candidates[i][0]))
+        i = previous[i]
+    return out[::-1]
+
+
 def _match(okeys: list[str], nkeys: list[str], texty: list[bool], ntexty: list[bool],
            ofixed: list[bool], nfixed: list[bool]) -> list[tuple[str, int, int, int, int]]:
     """Pair the blocks of a changed region by likeness, in order, where a
@@ -239,10 +365,22 @@ def _match(okeys: list[str], nkeys: list[str], texty: list[bool], ntexty: list[b
     a block split in two or two joined. A fixed
     block (one that moved) is paired with nothing."""
     n, m = len(okeys), len(nkeys)
-    if n * m > 900:
-        return [("block", 0, n, 0, m)]
     ow = [WORD.findall(k.lower()) if t and not f else [] for k, t, f in zip(okeys, texty, ofixed)]
     nw = [WORD.findall(k.lower()) if t and not f else [] for k, t, f in zip(nkeys, ntexty, nfixed)]
+    if n * m > 900:
+        out = []
+        a = b = 0
+        for i, j in [*_long_pairs(ow, nw), (n, m)]:
+            if a < i or b < j:
+                if a == i or b == j or (i - a) * (j - b) > 900:
+                    out.append(("block", a, i, b, j))
+                else:
+                    gap = _match(okeys[a:i], nkeys[b:j], texty[a:i], ntexty[b:j], ofixed[a:i], nfixed[b:j])
+                    out.extend((kind, a + i1, a + i2, b + j1, b + j2) for kind, i1, i2, j1, j2 in gap)
+            if i < n:
+                out.append(("pair", i, i + 1, j, j + 1))
+            a, b = i + 1, j + 1
+        return out
     best = [[0.0] * (m + 1) for _ in range(n + 1)]
     how: list[list[str]] = [[""] * (m + 1) for _ in range(n + 1)]
     for a in range(n + 1):
@@ -471,6 +609,8 @@ def _undo(new: str, seg: Segment, units: list[Unit]) -> str:
 def _structure_differs(a: str, b: str, tex: bool = False) -> bool:
     """Whether two texts differ in meaning (beyond reflowed whitespace),
     judged by pandoc."""
+    if a == b:
+        return False
     soft = lambda j: j.replace('"t": "SoftBreak"', '"t": "Space"')  # noqa: E731
     try:
         return soft(pandoc_blocks(a, tex)) != soft(pandoc_blocks(b, tex))

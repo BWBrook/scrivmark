@@ -3,11 +3,18 @@ offline edits into a review round so they become live tracked changes."""
 
 from __future__ import annotations
 
+import hashlib
+import json
+import secrets
+import subprocess
+from difflib import SequenceMatcher
 from html import escape
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from . import config, gitutil, latex, render, review, rounds
-from .errors import ScrivError
+from . import config, gitutil, latex, review, rounds, snapshots
+from .errors import ScrivError, StaleRevision
+from .state import revision
 from .textdiff import diff_units
 
 WORKTREE = "__WORKTREE__"
@@ -16,12 +23,8 @@ WORKTREE = "__WORKTREE__"
 def _normalize(incoming: str, existing: str | None) -> str:
     """Match existing line endings and BOM so an offline edit saved on Windows
     (CRLF or UTF-8 BOM) does not create spurious whole-file diffs."""
-    text = incoming
-    if existing is not None and not existing.startswith("\ufeff") and text.startswith("\ufeff"):
-        text = text[1:]
-    if existing is None or "\r\n" not in existing:
-        text = text.replace("\r\n", "\n").replace("\r", "\n")
-    return text
+    text = incoming.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    return "\ufeff" + text if existing and existing.startswith("\ufeff") else text
 
 
 def list_refs(root: Path) -> dict:
@@ -49,27 +52,31 @@ def list_refs(root: Path) -> dict:
     }
 
 
+def compatible_targets(ms: config.Manuscript, filename: str) -> list[str]:
+    ext = Path(filename).suffix.lower()
+    formats = [(".md", ".markdown", ".qmd", ".txt", ""), (".tex", ".ltx"),
+               (".yaml", ".yml"), (".bib", ".bibtex", ".biblatex")]
+    group = next((g for g in formats if ext in g), (ext,))
+    return [rel for rel in ms.sources if Path(rel).suffix.lower() in group]
+
+
 def match_target(ms: config.Manuscript, filename: str, explicit_target: str | None = None) -> str:
-    """Map an offline filename (e.g. `paper_edited_by_jane.md`) to a manuscript
-    source path in `ms.sources`, failing closed if ambiguous."""
+    norm = filename.strip().replace("\\", "/").removeprefix("./")
+    compatible = compatible_targets(ms, norm)
     if explicit_target:
-        target = explicit_target.strip().replace("\\", "/").lstrip("./")
-        if target not in ms.sources:
-            raise ScrivError(f"{target!r} is not a manuscript file. Available: {', '.join(ms.sources)}")
+        target = explicit_target.strip().replace("\\", "/").removeprefix("./")
+        if target not in compatible:
+            raise ScrivError(f"{target!r} is not a compatible manuscript file for {filename!r}.")
         return target
-    norm = filename.strip().replace("\\", "/").lstrip("./")
-    if norm in ms.sources:
+    if norm in compatible:
         return norm
-    base = Path(norm).name
-    exact_name = [f for f in ms.sources if Path(f).name == base]
-    if len(exact_name) == 1:
-        return exact_name[0]
-    ext = Path(norm).suffix.lower()
-    if len(ms.files) == 1 and (not ext or ext in (".md", ".qmd", ".markdown", ".tex", ".ltx", ".txt")):
-        return ms.files[0]
-    if len(ms.bibliography) == 1 and ext in (".bib", ".yaml", ".yml", ".json"):
-        return ms.bibliography[0]
-    raise ScrivError(f"Could not match {filename!r} to a manuscript file; choose one of: {', '.join(ms.sources)}")
+    matches = [f for f in compatible if Path(f).name == Path(norm).name]
+    if len(matches) == 1:
+        return matches[0]
+    if len(compatible) == 1:
+        return compatible[0]
+    raise ScrivError(f"Could not match {filename!r} to a manuscript file; choose one of: "
+                     f"{', '.join(compatible) or 'no compatible files'}")
 
 
 def _read_ref(root: Path, ms: config.Manuscript, ref: str) -> tuple[dict[str, str | None], str | None, str]:
@@ -77,7 +84,7 @@ def _read_ref(root: Path, ms: config.Manuscript, ref: str) -> tuple[dict[str, st
     if ref == WORKTREE:
         files = {rel: (root / rel).read_text() if (root / rel).exists() else None for rel in ms.sources}
         return files, None, "Working tree"
-    if not gitutil.ok(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"):
+    if ref.startswith("-") or not gitutil.ok(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"):
         raise ScrivError(f"Unknown git ref: {ref!r}")
     sha = gitutil.rev(root, f"{ref}^{{commit}}")
     files = {rel: gitutil.show(root, sha, rel) for rel in ms.sources}
@@ -91,18 +98,24 @@ def _diff_summary(ms: config.Manuscript, old_map: dict[str, str | None],
     changed_files: list[str] = []
     changes: list[dict] = []
     idx = 0
-    for rel in ms.sources:
+    for rel in dict.fromkeys([*ms.sources, *old_map, *new_map]):
         old = old_map.get(rel)
         new = new_map.get(rel)
         if old == new:
             continue
         changed_files.append(rel)
         old_s, new_s = old or "", new or ""
-        if rel not in ms.files:
+        if rel not in ms.files or new is None:
             idx += 1
+            before, after = old_s.splitlines(keepends=True), new_s.splitlines(keepends=True)
+            hunks = [(i, j, a, b) for op, i, j, a, b in SequenceMatcher(None, before, after).get_opcodes()
+                     if op != "equal"]
             changes.append({
-                "id": f"cmp{idx}", "type": "text", "file": rel, "line": 1,
-                "base": f"({len(old_s.splitlines())} lines)", "new": f"({len(new_s.splitlines())} lines)",
+                "id": f"cmp{idx}", "type": "file", "file": rel, "line": hunks[0][2] + 1 if hunks else 1,
+                "base": "".join("".join(before[i:j]) for i, j, _, _ in hunks),
+                "new": "".join("".join(after[a:b]) for _, _, a, b in hunks),
+                "hunks": [{"before": i + 1, "after": a + 1, "base": "".join(before[i:j]), "new": "".join(after[a:b])}
+                          for i, j, a, b in hunks],
             })
             continue
         for u in diff_units(old_s, new_s, latex.is_tex(rel)):
@@ -118,17 +131,40 @@ def _diff_summary(ms: config.Manuscript, old_map: dict[str, str | None],
     return changed_files, changes
 
 
+def _comparison(before: snapshots.Version, after: snapshots.Version, include_html: bool) -> dict:
+    changed_files, changes = _diff_summary(after.ms, before.files, after.files)
+    html, warnings, coverage = "", "", {}
+    images = snapshots.changed_images(before, after)
+    if include_html or images:
+        html, warnings = snapshots.preview(after, before, coverage=coverage, changed=images)
+        for graphic in coverage.get("figures_changed", []):
+            changed_files.append(graphic["file"])
+            changes.append({"id": f"cmp{len(changes) + 1}", "type": "file", "line": 1, **graphic})
+    if include_html:
+        for change in changes:
+            if "hunks" not in change:
+                continue
+            html += f'<section class="scrv-file-diff"><h3>{escape(change["file"])}</h3>'
+            for h in change["hunks"]:
+                html += f'<pre>@@ -{h["before"]} +{h["after"]} @@\n'
+                if h["base"]:
+                    html += f'<del class="scrv-del">{escape(h["base"].rstrip())}</del>\n'
+                if h["new"]:
+                    html += f'<ins class="scrv-ins">{escape(h["new"].rstrip())}</ins>'
+                html += "</pre>"
+            html += "</section>"
+    return {"files_changed": changed_files, "changes": changes, "file_changes": sum(c["type"] == "file" for c in changes),
+            "html": html if include_html else "", "coverage": coverage,
+            "warnings": [w for w in warnings.splitlines() if w.strip()]}
+
+
 def compare_refs(root: Path, base_ref: str, target_ref: str = WORKTREE, include_html: bool = True) -> dict:
     """Read-only redline comparison between two git refs (or a ref and the working tree)."""
     ms = config.load(root)
     old_map, base_sha, base_label = _read_ref(root, ms, base_ref)
     new_map, target_sha, target_label = _read_ref(root, ms, target_ref)
-    changed_files, changes = _diff_summary(ms, old_map, new_map)
-    html, warnings = "", ""
-    if include_html:
-        prose_new = {rel: new_map.get(rel) for rel in ms.files}
-        prose_old = {rel: (old_map.get(rel) or "") if old_map.get(rel) != new_map.get(rel) else None for rel in ms.files}
-        html, warnings = render.render(root, ms, overrides=prose_new, old_overrides=prose_old)
+    before = snapshots.version(root, ms, base_sha, old_map)
+    after = snapshots.version(root, ms, target_sha, new_map)
     return {
         "kind": "refs",
         "base_ref": base_ref,
@@ -137,126 +173,169 @@ def compare_refs(root: Path, base_ref: str, target_ref: str = WORKTREE, include_
         "target_label": target_label,
         "base_sha": base_sha,
         "target_sha": target_sha,
-        "files_changed": changed_files,
-        "changes": changes,
-        "html": html,
-        "warnings": [w for w in warnings.splitlines() if w.strip()][:20],
+        **_comparison(before, after, include_html),
     }
 
 
-def _prepare_offline_files(root: Path, ms: config.Manuscript, incoming: dict[str, str],
-                           base_map: dict[str, str | None]) -> dict[str, str]:
-    if not incoming:
+def uploads(incoming: list[dict] | dict[str, str]) -> list[dict]:
+    if isinstance(incoming, dict):
+        incoming = [{"name": k, "text": v} for k, v in incoming.items()]
+    if not isinstance(incoming, list) or not incoming:
         raise ScrivError("Provide at least one offline file to compare or import.")
-    out: dict[str, str] = {}
-    for raw_key, content in incoming.items():
-        if not isinstance(content, str):
-            raise ScrivError(f"File content for {raw_key!r} must be UTF-8 text.")
-        target = match_target(ms, raw_key, raw_key if raw_key in ms.sources else None)
-        out[target] = _normalize(content, base_map.get(target))
+    for item in incoming:
+        if (not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip()
+                or not isinstance(item.get("text"), str) or "\0" in item["text"]
+                or item.get("target") is not None and not isinstance(item["target"], str)):
+            raise ScrivError("Each upload needs a filename and UTF-8 text.")
+    return incoming
+
+
+def _prepare_offline_files(root: Path, ms: config.Manuscript, incoming: list[dict] | dict[str, str],
+                           base_map: dict[str, str | None]) -> dict[str, str]:
+    out = {}
+    seen = set()
+    for item in uploads(incoming):
+        target = match_target(ms, item["name"], item.get("target"))
+        path = (root / target).resolve()
+        if path in seen:
+            raise ScrivError(f"More than one upload targets {target}. Choose a unique destination for each file.")
+        seen.add(path)
+        out[target] = _normalize(item["text"], base_map.get(target))
     return out
 
 
-def compare_offline(root: Path, incoming: dict[str, str], base_ref: str = WORKTREE,
+def compare_offline(root: Path, incoming: list[dict] | dict[str, str], base_ref: str = WORKTREE,
                     include_html: bool = True) -> dict:
     """Read-only redline preview of offline-edited file(s) against `base_ref`
     (defaults to the current working tree). Changes nothing on disk."""
     ms = config.load(root)
     old_map, base_sha, base_label = _read_ref(root, ms, base_ref)
-    prepared = _prepare_offline_files(root, ms, incoming, old_map)
-    new_map = dict(old_map)
-    new_map.update(prepared)
-    changed_files, changes = _diff_summary(ms, old_map, new_map)
-    html, warnings = "", ""
-    if include_html:
-        prose_new = {rel: new_map.get(rel) for rel in ms.files}
-        prose_old = {rel: (old_map.get(rel) or "") if old_map.get(rel) != new_map.get(rel) else None for rel in ms.files}
-        html, warnings = render.render(root, ms, overrides=prose_new, old_overrides=prose_old)
+    before = snapshots.version(root, ms, base_sha, old_map)
+    prepared = _prepare_offline_files(root, before.ms, incoming, before.files)
+    after = snapshots.version(root, ms, base_sha, {**before.files, **prepared})
     return {
         "kind": "offline",
         "base_ref": base_ref,
         "base_label": base_label,
         "base_sha": base_sha,
         "files": sorted(prepared),
-        "files_changed": changed_files,
-        "changes": changes,
-        "html": html,
-        "warnings": [w for w in warnings.splitlines() if w.strip()][:20],
+        **_comparison(before, after, include_html),
     }
 
 
-def import_offline(root: Path, incoming: dict[str, str], author_branch: str | None = None,
-                   reviewer_name: str | None = None, reviewer_initials: str | None = None,
-                   statement: str | None = None, into_current: bool = False,
-                   expect: str | None = None) -> dict:
-    """Import offline-edited file(s) into a scrivmark review round so every edit
-    immediately becomes a live tracked change.
+def _merge_text(ours: str, original: str, theirs: str) -> tuple[str, bool]:
+    if ours == original or ours == theirs:
+        return theirs, False
+    if theirs == original:
+        return ours, False
+    with TemporaryDirectory() as tmp:
+        for name, text in zip(("current", "original", "offline"), (ours, original, theirs)):
+            (Path(tmp) / name).write_text(text)
+        merged = subprocess.run(["git", "merge-file", "--stdout", "--diff3", "current", "original", "offline"],
+                                cwd=tmp, capture_output=True, text=True)
+    if not 0 <= merged.returncode <= 127:
+        raise ScrivError(f"Could not compare the three versions. {merged.stderr.strip()}")
+    return merged.stdout, merged.returncode > 0
 
-    When `into_current` is True, writes atomically into the checked-out open
-    review round. Otherwise starts a new review round from `author_branch`
-    (optionally attributed to `reviewer_name`), then writes the files atomically.
-    """
-    ms = config.load(root)
-    if not incoming:
-        raise ScrivError("Provide at least one offline file to import.")
 
+def import_plan(root: Path, incoming: list[dict] | dict[str, str], author_branch: str | None = None,
+                into_current: bool = False, source_ref: str | None = None, *, preview: bool = True,
+                include_html: bool = True) -> tuple[dict, dict[str, str], dict[str, str | None]]:
+    """Plan once against the actual destination. Nothing here changes the checkout."""
+    current = gitutil.current_branch(root)
     if into_current:
         rv = review.active(root)
         if rv.status != "open":
-            raise ScrivError(f"Round {rv.id} is {rv.status}; offline edits can only be imported into an open round "
-                             "or into a new review round.")
+            raise ScrivError("Only an open review can receive an offline edit.")
         review.require_turn(rv)
-        base_map = {rel: rv.text(rel) for rel in ms.sources}
-        prepared = _prepare_offline_files(root, ms, incoming, base_map)
-        with review._locked(rv, expect, review.OPEN) as writes:
-            for rel, text in prepared.items():
-                writes[rel] = text
-        rv.reload()
-        live = review.live_changes(rv)
-        return {
-            "round": rv.id,
-            "branch": f"{review.BRANCH_PREFIX}{rv.id}",
-            "status": rv.status,
-            "files": sorted(prepared),
-            "changes": len(live),
-            "into_current": True,
-        }
+        ms, branch, sha, rev = rv.ms, current, gitutil.rev(root, "HEAD"), rv.rev()
+        base = WORKTREE
+    else:
+        if not author_branch and current.startswith(review.BRANCH_PREFIX):
+            author_branch = review.active(root).rec["round"]["author_branch"]
+        branch, sha, ms = rounds.start_base(root, author_branch)
+        base, rev = sha, None
+    old, _, _ = _read_ref(root, ms, base)
+    files = uploads(incoming)
+    prepared = _prepare_offline_files(root, ms, files, old)
+    result = {"branch": branch, "base_commit": sha, "rev": rev, "into_current": into_current,
+              "mapping": [{"name": f["name"], "target": dest} for f, dest in zip(files, prepared)],
+              "conflicts": {}}
+    if source_ref:
+        if source_ref == WORKTREE or source_ref.startswith("-"):
+            raise ScrivError("Choose a Git revision as the collaborator's starting point.")
+        ancestor, origin_sha, _ = _read_ref(root, ms, source_ref)
+        result["source_sha"] = origin_sha
+        initial = _prepare_offline_files(root, ms, files, ancestor)
+        result["offline_changes"] = _diff_summary(ms, ancestor, {**ancestor, **initial})[1]
+        result["author_changes"] = _diff_summary(ms, ancestor, old)[1]
+        for rel in prepared:
+            if old[rel] is None or ancestor[rel] is None:
+                raise ScrivError(f"Cannot merge {rel} because one version lacks this file.")
+            merged, conflict = _merge_text(old[rel], ancestor[rel], initial[rel])
+            if conflict:
+                result["conflicts"][rel] = merged
+                prepared[rel] = old[rel]
+            else:
+                prepared[rel] = merged
+    identity = json.dumps([str(root.resolve()), current, result, revision(root, [config.CONFIG]),
+                           old, files, prepared], sort_keys=True)
+    result["confirmation"] = hashlib.sha256(identity.encode()).hexdigest()
+    if preview:
+        selected = None if into_current else sha
+        before = snapshots.version(root, ms, selected, old, selected_manifest=True)
+        after = snapshots.version(root, ms, selected, {**old, **prepared}, selected_manifest=True)
+        result.update(kind="offline", base_ref=base, base_sha=selected, files=sorted(prepared),
+                      **_comparison(before, after, include_html))
+        result["base_label"] = f"{branch} · {sha[:8]}" + (" + local edits" if into_current else "")
+        if into_current and rv.rev() != rev:
+            raise StaleRevision("The manuscript changed during comparison. Preview it again.")
+    return result, prepared, old
 
-    # Resolve target paths before creating a branch so invalid names fail cleanly
-    branch = author_branch or gitutil.current_branch(root)
-    if branch.startswith(review.BRANCH_PREFIX):
-        try:
-            branch = review.active(root).rec["round"]["author_branch"]
-        except ScrivError:
-            pass
-    old_map, _, _ = _read_ref(root, ms, branch)
-    prepared = _prepare_offline_files(root, ms, incoming, old_map)
 
-    reviewer = None
-    if reviewer_name and reviewer_name.strip():
-        rname = reviewer_name.strip()
-        rinit = (reviewer_initials or "").strip() or config.initials_of(rname)
-        reviewer = config.Identity(rname, rinit)
-    stmt = (statement or "").strip() or None
-    if stmt is None and reviewer is not None:
-        stmt = f"Offline edits from {reviewer.name} imported into scrivmark."
-
-    rv = rounds.start(root, author_branch=branch, statement=stmt, reviewer=reviewer)
-    with review._locked(rv, None, review.OPEN) as writes:
+def import_offline(root: Path, incoming: list[dict] | dict[str, str], author_branch: str | None = None,
+                   reviewer_name: str | None = None, reviewer_initials: str | None = None,
+                   statement: str | None = None, into_current: bool = False, expect: str | None = None,
+                   source_ref: str | None = None, confirmation: str | None = None) -> dict:
+    plan, prepared, old = import_plan(root, incoming, author_branch, into_current, source_ref, preview=False)
+    if confirmation is not None and plan["confirmation"] != confirmation:
+        raise StaleRevision("The destination or upload changed. Preview the import again.")
+    if plan["conflicts"]:
+        raise ScrivError("Resolve overlapping offline and author edits before importing: " +
+                         ", ".join(plan["conflicts"]))
+    if into_current:
+        rv = review.active(root)
+        if expect is not None and expect != plan["rev"]:
+            raise StaleRevision("The round changed. Preview the import again.")
+    else:
+        reviewer = None
+        if reviewer_name and reviewer_name.strip():
+            name = reviewer_name.strip()
+            reviewer = config.Identity(name, (reviewer_initials or "").strip() or config.initials_of(name))
+        stmt = (statement or "").strip() or None
+        if not stmt and reviewer:
+            stmt = f"Offline edits from {reviewer.name} imported into scrivmark."
+        rv = rounds.start(root, author_branch=plan["branch"], statement=stmt, reviewer=reviewer,
+                          expect_base=plan["base_commit"])
+    backup = None
+    with review._locked(rv, plan["rev"], review.OPEN) as writes:
         for rel, text in prepared.items():
+            if rel not in rv.ms.sources or rv.text(rel) != old[rel]:
+                raise StaleRevision(f"{rel} changed. Preview the import again.")
+            if text == old[rel]:
+                continue
+            path = root / rel
+            if into_current and path.exists():
+                backup = backup or f".scrivmark/{rv.id}/before-import/{secrets.token_hex(6)}"
+                writes[f"{backup}/{rel}"] = path.read_bytes()
             writes[rel] = text
     rv.reload()
-    live = review.live_changes(rv)
-    return {
-        "round": rv.id,
-        "branch": f"{review.BRANCH_PREFIX}{rv.id}",
-        "author_branch": rv.rec["round"]["author_branch"],
-        "reviewer": rv.rec["round"]["reviewer"],
-        "status": rv.status,
-        "files": sorted(prepared),
-        "changes": len(live),
-        "into_current": False,
-    }
+    live = [c for c in review.live_changes(rv) if c["state"] != "rejected"]
+    return {"round": rv.id, "branch": f"{review.BRANCH_PREFIX}{rv.id}",
+            "author_branch": rv.rec["round"]["author_branch"], "reviewer": rv.rec["round"]["reviewer"],
+            "status": rv.status, "files": sorted(prepared), "changes": len(live),
+            "file_changes": sum(c["type"] == "file" for c in live),
+            "backup": backup, "into_current": into_current}
 
 
 def html_document(result: dict) -> str:
@@ -264,8 +343,10 @@ def html_document(result: dict) -> str:
     title = (f"Compare {result['base_label']} → {result.get('target_label') or ', '.join(result.get('files', []))}")
     n = len(result["changes"])
     files = ", ".join(result["files_changed"]) or "no differences"
+    warnings = "".join(f"<li>{escape(w)}</li>" for w in result.get("warnings", []))
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'\">"
         f"<title>{escape(title)}</title>"
         "<style>"
         "body{font:17px/1.6 Charter,Georgia,serif;max-width:52em;margin:2em auto;padding:0 1.2em;color:#1f2328;background:#fbfaf7}"
@@ -277,8 +358,10 @@ def html_document(result: dict) -> str:
         ".scrv-ins-block{background:#e6f4ea;box-shadow:-3px 0 0 #1b6e3a}"
         ".scrv-from::before,.scrv-to::before{display:block;font:600 11px/1.6 system-ui,sans-serif;text-transform:uppercase;color:#6b6f76}"
         ".scrv-from::before{content:'Moved from here'}.scrv-to::before{content:'Moved here'}"
+        "img{max-width:100%}pre{white-space:pre-wrap;overflow-wrap:anywhere}"
         "table{border-collapse:collapse;margin:1em auto}th,td{padding:3px 10px;border-bottom:1px solid #e4e1da}"
         "</style></head><body>"
         f"<div class='hdr'><b>{escape(title)}</b><br>{n} change{'s' if n != 1 else ''} ({escape(files)})</div>"
+        f"<ul>{warnings}</ul>"
         f"<article>{result['html']}</article></body></html>\n"
     )

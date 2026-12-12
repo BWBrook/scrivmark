@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import __version__, gitutil
 from .errors import ScrivError
-from .review import BRANCH_PREFIX, Review, change_status, drafts, resolve
+from .review import BRANCH_PREFIX, Review, answered_asks, change_status, drafts, live_changes, resolve
 
 QUOTE = 300
 CELL = 70
@@ -138,6 +138,14 @@ def markdown(rv: Review) -> str:
     out += ["", "**Statement**", ""] + _quote(rnd["statement"]) + [""]
 
     cs = rec["changes"]
+    if rv.status == "open" and live:
+        edits = live_changes(rv)
+        out += [f"## Live reviewer edits ({len(edits)})", "",
+                "Kept edits still go to the author for a decision. Rejected edits were restored locally.", ""]
+        for c in edits:
+            state = "kept" if c["state"] == "accepted" else c["state"]
+            out.append(f"- {c['id']} · {state} · {esc(c['file'])} · {esc(_short(c.get('reviewer', ''), CELL))}")
+        out.append("")
     if rv.status != "open":
         out += [f"## Changes ({len(cs)})", ""]
         if cs:
@@ -154,7 +162,7 @@ def markdown(rv: Review) -> str:
     else:
         out += ["No comments.", ""]
 
-    asks = rec.get("asks", [])
+    asks = answered_asks(rv) if live and rv.status != "closed" else rec.get("asks", [])
     if asks:
         out += [f"## Questions put to the assistant ({len(asks)})", ""]
         for a in asks:

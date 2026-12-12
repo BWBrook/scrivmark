@@ -33,7 +33,8 @@ def rev(repo: Path, ref: str) -> str:
 
 
 def current_branch(repo: Path) -> str:
-    return git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    ref = git(repo, "symbolic-ref", "-q", "HEAD", check=False).strip()
+    return ref.removeprefix("refs/heads/") or "HEAD"
 
 
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -41,7 +42,9 @@ SHA = re.compile(r"[0-9a-f]{40}")
 
 def show(repo: Path, commit: str, path: str) -> str | None:
     data = show_bytes(repo, commit, path)
-    return None if data is None else data.decode("utf-8", errors="surrogateescape")
+    if data is None:
+        return None
+    return data.decode("utf-8", errors="surrogateescape").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def show_bytes(repo: Path, commit: str, path: str) -> bytes | None:

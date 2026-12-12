@@ -76,7 +76,7 @@ def test_full_browser_round_lifecycle_without_cli(repo, monkeypatch, tmp_path):
 
     # 6. Return round via HTTP API -> reviewer is now in waiting mode
     st = c.get("/api/state").json()
-    ret = c.post("/api/round/return", json={"rev": st["rev"], "push": False, "statement": "Reviewed with care."})
+    ret = c.post("/api/round/return", json={"rev": st["rev"], "confirmation": pf_ok["confirmation"], "push": False, "statement": "Reviewed with care."})
     assert ret.status_code == 200 and ret.json()["changes"] == 1
     st = c.get("/api/state").json()
     assert st["mode"] == "waiting" and st["round"]["statement"] == "Reviewed with care."
@@ -99,7 +99,7 @@ def test_full_browser_round_lifecycle_without_cli(repo, monkeypatch, tmp_path):
     # 10. Decide change and respond for sign-off
     assert c.post("/api/decide", json={"change": "c1", "decision": "accept", "rev": st["rev"]}).status_code == 200
     st = c.get("/api/state").json()
-    resp = c.post("/api/round/respond", json={"rev": st["rev"], "push": False})
+    resp = c.post("/api/round/respond", json={"rev": st["rev"], "confirmation": c.get("/api/preflight?step=respond&push=0").json()["confirmation"], "push": False})
     assert resp.status_code == 200 and resp.json()["to"] == "reviewer"
     assert c.get("/api/state").json()["mode"] == "waiting"
 
@@ -110,7 +110,7 @@ def test_full_browser_round_lifecycle_without_cli(repo, monkeypatch, tmp_path):
     tid = st["threads"][0]["id"]
     assert c.post("/api/thread", json={"thread": tid, "status": "resolved", "rev": st["rev"]}).status_code == 200
     st = c.get("/api/state").json()
-    closed = c.post("/api/round/close", json={"rev": st["rev"], "push": False})
+    closed = c.post("/api/round/close", json={"rev": st["rev"], "confirmation": c.get("/api/preflight?step=close&push=0").json()["confirmation"], "push": False})
     assert closed.status_code == 200 and closed.json()["merged_into"] == "main"
 
     # Back on main with the accepted edit merged
@@ -128,7 +128,7 @@ def test_abandon_checkout_open_and_request_endpoints(repo):
     assert not pf["ready"] and pf["checks"][0]["forceable"]
     assert c.get("/api/preflight?step=abandon&force=1").json()["ready"]
     st = c.get("/api/state").json()
-    ab = c.post("/api/round/abandon", json={"rev": st["rev"], "force": True})
+    ab = c.post("/api/round/abandon", json={"rev": st["rev"], "confirmation": c.get("/api/preflight?step=abandon&force=1").json()["confirmation"], "force": True})
     assert ab.status_code == 200 and ab.json()["branch"] == "main"
     assert gitutil.current_branch(repo) == "main"
     assert gitutil.ok(repo, "rev-parse", "--verify", f"refs/tags/scrivmark/{rid}/abandoned")
@@ -176,3 +176,47 @@ def test_skill_install_and_doctor_support_gemini_alongside_claude_and_codex(tmp_
     assert "✓ agent guide in .codex" in doc.output
     assert "✓ agent guide in .gemini/config" in doc.output
 
+
+
+def test_same_bytes_in_the_next_turn_cannot_take_a_reviewers_source_edit(repo, monkeypatch):
+    from scrivmark import rounds
+
+    rv = rounds.start(repo)
+    client = _client(repo)
+    src = client.get("/api/source?file=paper.md&lines=8-8").json()
+    rounds.return_round(repo, push=False)
+    monkeypatch.setenv("SCRIVMARK_AS", "Author")
+    rounds.open_round(repo, rv.id)
+    previous = (repo / "paper.md").read_bytes()
+    assert client.post("/api/source", json={**src, "text": "Late revision."}).status_code == 409
+    assert (repo / "paper.md").read_bytes() == previous
+
+
+def test_finish_interrupted_close_from_the_author_branch_in_the_viewer(repo, monkeypatch, tmp_path):
+    import pytest
+    from conftest import git
+    from scrivmark.errors import ScrivError
+
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "-qu", "origin", "main")
+    rv = rounds.start(repo)
+    rounds.return_round(repo)
+    monkeypatch.setenv("SCRIVMARK_AS", "A. Author")
+    hook = origin / "hooks" / "update"
+    hook.write_text('#!/bin/sh\ntest "$1" != refs/heads/main\n')
+    hook.chmod(0o755)
+    with pytest.raises(ScrivError, match="Merged locally"):
+        rounds.close_round(repo)
+    hook.unlink()
+    client = _client(repo)
+    info = client.get("/api/rounds").json()
+    assert info["retry_close"] == rv.id and info["current"] is None
+    assert client.get("/api/preflight?step=close&round=other").status_code == 409
+    pf = client.get(f"/api/preflight?step=close&round={rv.id}").json()
+    assert pf["resumed"] and pf["ready"]
+    result = client.post("/api/round/close", json={k: pf[k] for k in ("round", "rev", "confirmation")})
+    assert result.json()["merged_into"] == "main"
+    assert gitutil.rev(origin, "main") == gitutil.rev(repo, "HEAD")
+    assert client.get("/api/rounds").json()["retry_close"] is None

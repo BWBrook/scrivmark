@@ -65,8 +65,30 @@ def test_a_long_run_of_edited_paragraphs_is_not_searched_for_moves():
     being compared with every added one."""
     old = "\n\n".join(f"Observation {i} describes ecological variation across mountains and valleys." for i in range(300)) + "\n"
     start = time.perf_counter()
-    assert kinds(old, old.replace("ecological variation", "seasonal patterns")) == ["block"]
+    assert kinds(old, old.replace("ecological variation", "seasonal patterns")) == ["text"] * 300
     assert time.perf_counter() - start < 5
+
+
+def test_moving_the_first_paragraph_past_a_long_run_keeps_separate_word_edits():
+    rows = [f"Observation {i} provides a high count of individuals during cold conditions." for i in range(60)]
+    old = doc(*rows)
+    new = doc(*rows[1:], rows[0]).replace("high", "low")
+    assert kinds(old, new) == ["text"] * 59 + ["move"]
+
+
+def test_a_kept_move_to_a_different_destination_requires_another_decision(repo):
+    source = repo / "paper.md"
+    source.write_text(doc(0, 1, 2, 3, 4))
+    git(repo, "commit", "-qam", "Manuscript")
+    rv = rounds.start(repo)
+    source.write_text(doc(0, 3, 1, 2, 4))
+    first, = review.live_changes(rv)
+    review.decide_live(rv, first["key"], "accepted", "BWB")
+    source.write_text(doc(3, 0, 1, 2, 4))
+    second, = review.live_changes(rv)
+    assert first["type"] == second["type"] == "move"
+    assert first["reviewer"] == second["reviewer"] and first["b_range"] == second["b_range"]
+    assert first["key"] != second["key"] and second["state"] == "pending"
 
 
 def returned(repo, monkeypatch, old, new):

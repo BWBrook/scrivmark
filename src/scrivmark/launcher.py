@@ -177,12 +177,18 @@ def _wsl_win_special(folder: str) -> tuple[str, Path] | None:
 
 def _wsl_vbs_script(distro: str, port: int, python_exe: str | None = None) -> str:
     py = python_exe or sys.executable
-    cmd = f'wsl.exe -d {distro} -- "{py}" -m scrivmark hub --ensure --port {port}'
+    cmd = f'wsl.exe -d "{distro}" -- "{py}" -m scrivmark hub --ensure --port {port}'
     esc = cmd.replace('"', '""')
     return (
         'Set sh = CreateObject("WScript.Shell")\r\n'
-        f'sh.Run "{esc}", 0, True\r\n'
-        f'sh.Run "http://localhost:{port}", 1, False\r\n'
+        f'Set job = sh.Exec("{esc}")\r\n'
+        'url = Trim(Replace(Replace(job.StdOut.ReadAll, vbCr, ""), vbLf, ""))\r\n'
+        'errMsg = job.StdErr.ReadAll\r\n'
+        'If job.ExitCode <> 0 Or InStr(url, "http://127.0.0.1:") <> 1 Then\r\n'
+        '  MsgBox "Could not open Scrivmark. " & errMsg & url, vbExclamation, "Scrivmark"\r\n'
+        '  WScript.Quit 1\r\n'
+        'End If\r\n'
+        'sh.Run url, 1, False\r\n'
     )
 
 
@@ -260,8 +266,11 @@ def _install_desktop(kind: str, port: int) -> dict:
         exe = macos_dir / "Scrivmark"
         exe.write_text(
             "#!/bin/sh\n"
-            f'PATH={shlex.quote(_service_path_env())} {shlex.quote(py)} -m scrivmark hub --ensure --port {port} >/dev/null 2>&1\n'
-            f'open "http://localhost:{port}"\n'
+            f'url=$(PATH={shlex.quote(_service_path_env())} {shlex.quote(py)} -m scrivmark hub --ensure --port {port} 2>&1) || {{\n'
+            "  /usr/bin/osascript -e 'on run argv' -e 'display alert \"Could not open Scrivmark\" message (item 1 of argv)' -e 'end run' \"$url\"\n"
+            "  exit 1\n"
+            "}\n"
+            '/usr/bin/open "$url"\n'
         )
         exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         os.utime(app, None)
@@ -279,7 +288,7 @@ def _install_desktop(kind: str, port: int) -> dict:
             "Type=Application\n"
             "Name=Scrivmark\n"
             "Comment=Track changes and comments for Markdown, Quarto, and LaTeX manuscripts\n"
-            f'Exec=sh -c "{shlex.quote(py)} -m scrivmark hub --ensure --port {port} && xdg-open http://localhost:{port}"\n'
+            f'Exec="{py}" -m scrivmark hub --ensure --browser --port {port}\n'
             "Icon=scrivmark\n"
             "Terminal=false\n"
             "Categories=Office;Education;Science;\n"

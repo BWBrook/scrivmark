@@ -4,13 +4,16 @@ threads and drafts. Lifecycle transitions live in `rounds`."""
 import hashlib
 import json
 import re
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from difflib import unified_diff
+from itertools import islice
 from pathlib import Path
 
 from . import config, gitutil, latex, record
-from .errors import Conflict, ScrivError
+from .errors import Conflict, ScrivError, StaleRevision
 from .state import LOCAL, atomic_write, local_dir, read_json, revision, transaction
 from .textdiff import diff_units, projection
 
@@ -51,7 +54,8 @@ class Review:
         """Everything a human or agent sees before acting: the manuscript, the
         record, drafts, asks, and local open-round edit state. A revision of
         these is what `--expect` checks."""
-        return self.watched() + [self.drafts_rel, self.asks_rel, self.accepted_rel]
+        return [*self.watched(), config.CONFIG, str(config.AS_FILE), self.drafts_rel, self.asks_rel,
+                self.accepted_rel, self.reverted_rel]
 
     def rev(self) -> str:
         return revision(self.root, self.guarded())
@@ -181,6 +185,18 @@ PHASE_ERROR = {
 }
 
 
+def _source_text(path: Path, text: str) -> str:
+    """All source offsets refer to LF text. Restore the working file's line endings on write."""
+    data = path.read_bytes() if path.is_file() else b""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if b"\r" in data:
+        if b"\n" not in data:
+            return text.replace("\n", "\r")
+        if data.count(b"\n") == data.count(b"\r\n"):
+            return text.replace("\n", "\r\n")
+    return text
+
+
 @contextmanager
 def _locked(rv: Review, expect: str | None, allowed: tuple[str, ...]):
     """Take the lock, check `expect`, reload the record and only then check
@@ -196,6 +212,8 @@ def _locked(rv: Review, expect: str | None, allowed: tuple[str, ...]):
         for rel in writes:
             if rel != rv.record_rel and not rel.startswith(f"{LOCAL}/"):
                 writable(rv, rel)
+                if isinstance(writes[rel], str):
+                    writes[rel] = _source_text(rv.root / rel, writes[rel])
     rv.after = writes.rev
 
 
@@ -333,6 +351,28 @@ def target(rv: Review, change: dict) -> dict:
         return {"state": "gone"}
     exp, ranges = expected(rv, change["file"])
     pr = None if cur == exp else projection(exp, cur)
+    return _target(change, exp, cur, pr, ranges)
+
+
+def targets(rv: Review, texts: dict[str, str | None] | None = None) -> dict[str, dict]:
+    """Project the whole catalogue once per file against a single snapshot."""
+    by_file = {}
+    for c in rv.rec["changes"]:
+        if c["type"] != "file":
+            by_file.setdefault(c["file"], []).append(c)
+    out = {}
+    for path, group in by_file.items():
+        cur = texts[path] if texts is not None else rv.text(path)
+        if cur is None:
+            out.update({c["id"]: {"state": "gone"} for c in group})
+            continue
+        exp, ranges = expected(rv, path)
+        pr = None if cur == exp else projection(exp, cur)
+        out.update({c["id"]: _target(c, exp, cur, pr, ranges) for c in group})
+    return out
+
+
+def _target(change: dict, exp: str, cur: str, pr, ranges: dict) -> dict:
     found = [_site_target(exp, cur, pr, ranges[key]) for key, *_ in _sites(change)]
     state = max((f["state"] for f in found), key=RANK.__getitem__)
     if state == "gone":
@@ -369,13 +409,37 @@ def locate(rv: Review, change: dict) -> tuple[int, int] | None:
 
 def _file_live(rv: Review, c: dict) -> bool:
     returned = rv.rec["round"]["returned"]
-    cur = (rv.root / c["file"]).read_bytes() if (rv.root / c["file"]).exists() else None
-    if c["status"] == "D":
-        return cur is None
-    r_bytes = gitutil.show_bytes(rv.root, returned, c["file"])
-    if r_bytes is None or (c["status"] == "R" and (rv.root / c["old_file"]).exists()):
+    current = rv.root / c["file"]
+    if current.is_symlink():
         return False
-    return cur == r_bytes
+    if c["status"] == "D":
+        return not current.exists()
+    r_bytes = gitutil.show_bytes(rv.root, returned, c["file"])
+    if c["status"] == "R":
+        previous = rv.root / c["old_file"]
+        if previous.exists() or previous.is_symlink():
+            return False
+    return r_bytes is not None and current.is_file() and current.read_bytes() == r_bytes
+
+
+def _file_diff(a: bytes | None, b: bytes | None, old: str, new: str) -> str:
+    a, b = a or b"", b or b""
+    if gitutil.is_binary(a) or gitutil.is_binary(b):
+        return f"Binary file ({len(a)} → {len(b)} bytes)"
+    lines = unified_diff(a.decode(errors="replace").splitlines(), b.decode(errors="replace").splitlines(),
+                         fromfile=old, tofile=new, lineterm="")
+    preview = "\n".join(islice(lines, 80))
+    return preview[:12000] + ("\n… (preview truncated)" if len(preview) > 12000 or next(lines, None) else "")
+
+
+def _file_conflict(rv: Review, c: dict) -> str:
+    path = rv.root / c["file"]
+    if c["status"] == "R" and ((old := rv.root / c["old_file"]).exists() or old.is_symlink()):
+        return f"{old.name} has been recreated. Restoring the original would overwrite it."
+    if path.is_symlink() or not path.is_file():
+        return f"{c['file']} is no longer a regular file."
+    old = gitutil.show_bytes(rv.root, rv.rec["round"]["returned"], c["file"])
+    return f"{c['file']} changed after return.\n" + _file_diff(old, path.read_bytes(), "Returned", "Current")
 
 
 def change_status(rv: Review, c: dict) -> str:
@@ -385,15 +449,34 @@ def change_status(rv: Review, c: dict) -> str:
     return "pending" if live else "superseded"
 
 
-def changes(rv: Review) -> list[dict]:
+def changes(rv: Review, locations: dict[str, dict] | None = None) -> list[dict]:
     """Each change with its state and, for text, the sentence around it as the
     reviewer left it, the change marked «»."""
     out = []
     returned = rv.rec["round"].get("returned")
+    locations = targets(rv) if locations is None else locations
+    texts = {}
     for c in rv.rec["changes"]:
-        x = dict(c, state=change_status(rv, c))
+        whole = c["type"] == "file"
+        if whole:
+            live = exact = _file_live(rv, c)
+        else:
+            place = locations[c["id"]]["state"]
+            live, exact = place != "gone", place == "exact"
+        state = c["decision"] or ("pending" if live else "superseded")
+        x = dict(c, state=state, can_reject=state in ("pending", "accepted") and exact,
+                 can_undo=state == "accepted" or (state == "rejected" and not whole and exact))
+        if whole:
+            old = c.get("old_file") or c["file"]
+            a = gitutil.show_bytes(rv.root, rv.rec["round"]["base"], old)
+            b = gitutil.show_bytes(rv.root, returned, c["file"])
+            x["diff"] = _file_diff(a, b, old, c["file"])
+            if not live and state in ("accepted", "superseded"):
+                x["conflict"] = _file_conflict(rv, c)
         if returned and c["type"] != "file" and c.get("r_range"):
-            text = gitutil.show(rv.root, returned, c["file"]) or ""
+            if c["file"] not in texts:
+                texts[c["file"]] = _r_text(rv, c["file"])
+            text = texts[c["file"]]
             s, e = c["r_range"]
             x["line"] = text.count("\n", 0, s) + 1
             if c["type"] == "move":
@@ -408,6 +491,15 @@ def _find_change(rv: Review, cid: str) -> dict:
         if c["id"] == cid:
             return c
     raise ScrivError(f"No change {cid} in round {rv.id}")
+
+
+def _record_decision(c: dict, decision: str, who: str, at: str, because: str | None, agent: str | None) -> None:
+    c.update({"decision": decision, "by": who, "at": at})
+    c.pop("because", None)
+    c.pop("agent", None)
+    if because and because.strip():
+        c["because"] = because.strip()
+    c.update(_agent(agent))
 
 
 def decide(rv: Review, cid: str, decision: str, who: str, expect: str | None = None,
@@ -426,59 +518,60 @@ def decide(rv: Review, cid: str, decision: str, who: str, expect: str | None = N
                            "Add --because to record why you rewrote it.")
         if decision == "rejected":
             writes.update(_reject_writes(rv, c))
-        c.update({"decision": decision, "by": who, "at": record.now()})
-        c.pop("because", None)
-        c.pop("agent", None)
-        if because and because.strip():
-            c["because"] = because.strip()
-        c.update(_agent(agent))
+        _record_decision(c, decision, who, record.now(), because, agent)
         writes[rv.record_rel] = record.dumps(rv.rec)
     if decision == "rejected" and c["type"] == "file" and c["status"] in ("D", "R"):
         gitutil.git(rv.root, "add", "--", c["old_file"] or c["file"])
-    return c
+    return dict(c, can_undo=decision == "accepted" or c["type"] != "file")
 
 
 def decide_all(rv: Review, decision: str, who: str, expect: str | None = None,
-               because: str | None = None, agent: str | None = None) -> dict:
-    """Accept or reject every pending change. Accepting runs in one transaction;
-    rejecting applies each change in turn and leaves any whose text shifted."""
-    if decision == "accepted":
-        with _locked(rv, expect, RETURNED) as writes:
-            done = []
-            at = record.now()
-            why = because.strip() if because and because.strip() else None
-            for c in rv.rec["changes"]:
-                if change_status(rv, c) != "pending":
-                    continue
-                c.update({"decision": "accepted", "by": who, "at": at})
-                c.pop("because", None)
-                c.pop("agent", None)
-                if why:
-                    c["because"] = why
-                c.update(_agent(agent))
-                done.append(c["id"])
-            if done:
-                writes[rv.record_rel] = record.dumps(rv.rec)
-        return {"done": done, "skipped": []}
-    if decision != "rejected":
+               because: str | None = None, agent: str | None = None, stop_on_conflict: bool = False) -> dict:
+    """Evaluate all pending changes against the same snapshot and write each file once."""
+    if decision not in ("accepted", "rejected"):
         raise ScrivError(f"Unknown decision {decision!r}")
-    pending_ids = [c["id"] for c in changes(rv) if c["state"] == "pending"]
-    if not pending_ids:
-        with _locked(rv, expect, RETURNED):
-            return {"done": [], "skipped": []}
-    done, skipped, cur_expect = [], [], expect
-    for cid in pending_ids:
-        try:
-            decide(rv, cid, "rejected", who, cur_expect, because, agent)
-            done.append(cid)
-            cur_expect = rv.after
-        except Conflict as e:
-            skipped.append({"id": cid, "reason": str(e)})
+    done, skipped, restored = [], [], []
+    with _locked(rv, expect, RETURNED) as writes:
+        paths = {c["file"] for c in rv.rec["changes"] if c["type"] != "file"}
+        texts = {path: rv.text(path) for path in paths}
+        locations = targets(rv, texts)
+        at, by_file = record.now(), {}
+        for c in rv.rec["changes"]:
+            if c["decision"]:
+                continue
+            whole = c["type"] == "file"
+            t = locations.get(c["id"])
+            if (whole and not _file_live(rv, c)) or (not whole and t["state"] == "gone"):
+                continue
+            if decision == "rejected":
+                try:
+                    if whole:
+                        writes.update(_reject_writes(rv, c))
+                        if c["status"] in ("D", "R"):
+                            restored.append(c["old_file"] or c["file"])
+                    else:
+                        _require_exact(c, t)
+                        by_file.setdefault(c["file"], []).append(c)
+                except Conflict as e:
+                    skipped.append({"id": c["id"], "reason": str(e)})
+                    if stop_on_conflict:
+                        break
+                    continue
+            _record_decision(c, decision, who, at, because, agent)
+            done.append(c["id"])
+        for path, group in by_file.items():
+            writes[path] = _revert_text(texts[path], group, locations)
+        if done:
+            writes[rv.record_rel] = record.dumps(rv.rec)
+    if restored:
+        gitutil.git(rv.root, "add", "--", *restored)
     return {"done": done, "skipped": skipped}
 
 
 def _reject_writes(rv: Review, c: dict) -> dict:
     if c["type"] == "file":
+        if not _file_live(rv, c):
+            raise Conflict(f"{c['id']} was not rejected. {_file_conflict(rv, c)}")
         base = rv.rec["round"]["base"]
         old = gitutil.show_bytes(rv.root, base, c["old_file"] or c["file"])
         if c["status"] == "A":
@@ -489,6 +582,11 @@ def _reject_writes(rv: Review, c: dict) -> dict:
             return {c["file"]: None, c["old_file"]: old}
         return {c["file"]: old}
     t = target(rv, c)
+    _require_exact(c, t)
+    return {c["file"]: _put(rv.text(c["file"]), t, [s[3] for s in _sites(c)])}
+
+
+def _require_exact(c: dict, t: dict) -> None:
     if t["state"] != "exact":
         why = {
             "gone": "it has been edited since the review",
@@ -498,7 +596,6 @@ def _reject_writes(rv: Review, c: dict) -> dict:
         raise Conflict(f"{c['id']} was not rejected because {why}. Nothing was changed. Edit the passage yourself "
                        f"instead; the change then becomes superseded, and `scrivmark reject {c['id']} --because \"...\"` "
                        "records your reason with it.")
-    return {c["file"]: _put(rv.text(c["file"]), t, [s[3] for s in _sites(c)])}
 
 
 def _put(cur: str, t: dict, texts: list[str]) -> str:
@@ -542,8 +639,9 @@ def undecide(c: dict) -> None:
 # ---------------------------------------------------------------- live (open) edits
 
 
-def _live_key(rel: str, u, occ: int) -> str:
-    raw = f"{rel}\0{u.type}\0{u.old_text}\0{u.new_text}\0{occ}".encode()
+def _live_key(rel: str, kind: str, start: tuple[int, int] | None, old: str | None,
+              new: str | None, destination: tuple[int, int] | None = None) -> str:
+    raw = json.dumps([rel, kind, start, old, new, destination]).encode()
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
@@ -564,29 +662,47 @@ def live_changes(rv: Review) -> list[dict]:
         old = gitutil.show(rv.root, base_ref, rel) or ""
         if old == cur:
             continue
-        seen: dict[tuple[str, str, str], int] = {}
         for u in diff_units(old, cur, latex.is_tex(rel)):
             idx += 1
-            sig = (u.type, u.old_text, u.new_text)
-            occ = seen.get(sig, 0)
-            seen[sig] = occ + 1
-            key = _live_key(rel, u, occ)
-            hit = acc.get(key)
+            key = _live_key(rel, u.type, u.old, u.old_text, u.new_text, u.arrived.old if u.arrived else None)
             entry = {
                 "id": f"e{idx}", "key": key, "live": True, "type": u.type, "file": rel, "old_file": None,
                 "base": u.old_text, "reviewer": u.new_text, "r_range": list(u.new), "b_range": list(u.old),
                 "line": cur.count("\n", 0, u.new[0]) + 1,
                 "context": _context(cur, u.new[0], u.new[1], None, span=70)["before"],
-                "decision": "accepted" if hit else None,
-                "state": "accepted" if hit else "pending",
-                "by": hit.get("by") if hit else None,
-                "at": hit.get("at") if hit else None,
             }
             if u.type == "move":
                 entry["from"] = {"r_range": list(u.left.new), "reviewer": u.left.new_text}
                 entry["to"] = {"b_range": list(u.arrived.old), "base": u.arrived.old_text}
                 entry["from_line"] = cur.count("\n", 0, u.left.new[0]) + 1
             out.append(entry)
+    for rel in dict.fromkeys(rv.ms.bibliography):
+        if rel in rv.ms.files:
+            continue
+        old, cur = gitutil.show(rv.root, base_ref, rel), rv.text(rel)
+        if old == cur:
+            continue
+        idx += 1
+        status = "A" if old is None else "D" if cur is None else "M"
+        a = old.encode() if old is not None else None
+        b = cur.encode() if cur is not None else None
+        out.append({"id": f"e{idx}", "key": _live_key(rel, "file", None, old, cur),
+                    "live": True, "type": "file", "file": rel, "old_file": None, "status": status,
+                    "r_range": None, "base": "", "reviewer": _summary(status, rel, None, a, b),
+                    "diff": _file_diff(a, b, rel, rel)})
+    counts = Counter(c["key"] for c in out)
+    for c in out:
+        conflict = None
+        if counts[c["key"]] > 1:
+            conflict = "Several edits occupy the same base position. Edit the source directly."
+        elif c.get("status") in ("A", "D"):
+            conflict = "Use Git to restore an added or deleted bibliography file."
+        hit = None if conflict else acc.get(c["key"])
+        c.update(decision="accepted" if hit else None, state="unavailable" if conflict else "accepted" if hit else "pending",
+                 by=hit.get("by") if hit else None, at=hit.get("at") if hit else None,
+                 can_reject=not conflict, can_undo=bool(hit))
+        if conflict:
+            c["conflict"] = conflict
     for entry in reversed(read_json(rv.root / rv.reverted_rel, [])):
         if not isinstance(entry, dict) or not entry.get("files"):
             continue
@@ -606,26 +722,38 @@ def live_changes(rv: Review) -> list[dict]:
                 "base": meta.get("base", ""), "reviewer": meta.get("reviewer", ""),
                 "r_range": None, "line": meta.get("line"),
                 "decision": "rejected", "state": "rejected",
+                "can_reject": False, "can_undo": True,
                 "by": meta.get("by"), "at": entry.get("at"),
             })
     return out
 
 
-def _revert_live_file(cur: str, items: list[dict]) -> str:
-    """Restore the base text of each live change in `items` for one file."""
-    sites = sorted(
-        ((rng, at, k, base) for k, c in enumerate(items) for _, rng, at, base, _ in _sites(c)),
-        key=lambda s: s[:3],
-    )
+def _revert_text(cur: str, items: list[dict], locations: dict | None = None) -> str:
+    """Restore disjoint sites in base order, including both ends of each move."""
+    sites = []
+    for k, c in enumerate(items):
+        for key, rng, at, base, _ in _sites(c):
+            if locations is not None:
+                rng = locations[c["id"]]["range" if key == c["id"] else "from"]
+            sites.append((rng, at, k, base))
     parts, pos = [], 0
-    for (s, e), _, _, base in sites:
+    for (s, e), _, _, base in sorted(sites):
         if s < pos:
-            raise Conflict("Overlapping live edits could not be reverted together; revert one at a time.")
+            raise Conflict("Overlapping edits could not be reverted together; revert one at a time.")
         parts.append(cur[pos:s])
         parts.append(base)
         pos = e
     parts.append(cur[pos:])
     return "".join(parts)
+
+
+def _revert_live_file(rv: Review, cur: str, items: list[dict]) -> str:
+    if items[0]["type"] == "file":
+        old = gitutil.show(rv.root, rv.rec["round"]["base"], items[0]["file"])
+        if old is None:
+            raise Conflict("The original file is unavailable. Nothing was changed.")
+        return old
+    return _revert_text(cur, items)
 
 
 def _record_revert(rv: Review, writes: dict, files: dict[str, tuple[str, str]],
@@ -654,17 +782,19 @@ def decide_live(rv: Review, eid: str, decision: str, who: str, expect: str | Non
         c = next((x for x in cs if x["id"] == eid or x["key"] == eid), None)
         if c is None:
             raise ScrivError(f"No live edit {eid} in round {rv.id}")
+        if not c["can_reject"]:
+            raise Conflict(c.get("conflict") or "This edit was already rejected. Undo it first.")
         acc = read_json(rv.root / rv.accepted_rel, [])
         if decision == "accepted":
             if not any(x.get("key") == c["key"] for x in acc):
                 acc.append({"key": c["key"], "file": c["file"], "base": c["base"], "reviewer": c["reviewer"],
                             "by": who, "at": record.now()})
                 writes[rv.accepted_rel] = json.dumps(acc, indent=2, ensure_ascii=False)
-            return {**c, "decision": "accepted", "state": "accepted", "by": who}
+            return {**c, "decision": "accepted", "state": "accepted", "by": who, "can_undo": True}
         cur = rv.text(c["file"])
         if cur is None:
             raise Conflict(f"{c['file']} does not exist.")
-        new_text = _revert_live_file(cur, [c])
+        new_text = _revert_live_file(rv, cur, [c])
         writes[c["file"]] = new_text
         cleaned = [x for x in acc if x.get("key") != c["key"]]
         if len(cleaned) != len(acc):
@@ -672,7 +802,8 @@ def decide_live(rv: Review, eid: str, decision: str, who: str, expect: str | Non
         uid = _record_revert(rv, writes, {c["file"]: (cur, new_text)},
                              {"type": c["type"], "file": c["file"], "line": c.get("line"),
                               "base": c["base"], "reviewer": c["reviewer"], "by": who})
-        return {**c, "decision": "rejected", "state": "rejected", "by": who, "undo_id": uid}
+        return {**c, "decision": "rejected", "state": "rejected", "by": who, "undo_id": uid,
+                "can_undo": True, "can_reject": False}
 
 
 def decide_all_live(rv: Review, decision: str, who: str, expect: str | None = None) -> dict:
@@ -702,7 +833,7 @@ def decide_all_live(rv: Review, decision: str, who: str, expect: str | None = No
             cur = rv.text(rel)
             if cur is None:
                 continue
-            new_text = _revert_live_file(cur, items)
+            new_text = _revert_live_file(rv, cur, items)
             writes[rel] = new_text
             snapshots[rel] = (cur, new_text)
         uid = _record_revert(rv, writes, snapshots,
@@ -762,7 +893,8 @@ def contest(rv: Review, cid: str, who: str, because: str, expect: str | None = N
             base = _signoff_base(rv)
             put_back = read_json(rv.root / _put_back_rel(rv), {})
             files = put_back.get("files", {}) if put_back.get("commit") == base else {}
-            files[c["file"]] = hashlib.sha256(writes[c["file"]].encode()).hexdigest()
+            restored = _source_text(rv.root / c["file"], writes[c["file"]])
+            files[c["file"]] = hashlib.sha256(restored.encode()).hexdigest()
             writes[_put_back_rel(rv)] = json.dumps({"commit": base, "files": files})
         c.setdefault("contested", []).append({"by": who, "at": record.now(), "because": because.strip(),
                                               "was": was, **_agent(agent)})
@@ -777,6 +909,8 @@ def _put_back_rel(rv: Review) -> str:
 def _signoff_base(rv: Review) -> str:
     """The commit the authors handed over at their last response (HEAD for
     records from before handovers named their commit)."""
+    if integrated := rv.rec["round"].get("signoff_integration"):
+        return integrated
     hs = handovers(rv.rec)
     return hs[-1].get("commit", "HEAD") if hs and hs[-1]["to"] == "reviewer" else "HEAD"
 
@@ -850,10 +984,8 @@ def anchor_quote(rv: Review, rel: str, quote: str, prefix: str = "", suffix: str
         raise ScrivError(f"{rel} does not exist")
     if not quote.strip():
         raise ScrivError("The quote is empty")
-    pat = re.compile(
-        _ws_pattern(quote)
-    )
-    hits = [m.span() for m in pat.finditer(text)]
+    pat = re.compile(f"(?=({_ws_pattern(quote)}))")
+    hits = [m.span(1) for m in pat.finditer(text)]
     everywhere = hits
     if within:
         hits = [h for h in hits if within[0] <= h[0] and h[1] <= within[1]]
@@ -1254,6 +1386,7 @@ def agents(rv: Review, also: str | None = None) -> list[str]:
     names = [h.get("agent") for h in rec["round"].get("handovers") or []]
     names += [c.get("agent") for c in rec["changes"]]
     names += [e.get("by") for e in rec.get("drafted_edits") or []]
+    names += [a.get("answered_by") for a in answered_asks(rv)]
     for t in rec["threads"]:
         names.append((t.get("resolved_by") or {}).get("agent"))
         for m in t["messages"]:
@@ -1522,8 +1655,6 @@ def triage(rv: Review, did: str, keep: bool, who: str, body: str | None = None,
 
 
 # ---------------------------------------------------------------- asks
-# Questions the human queues for their agent from the viewer. Like drafts they
-# are local to this machine and never reach the record or the other side.
 
 
 def _asks_path(rv: Review) -> Path:
@@ -1572,27 +1703,45 @@ def apply_ask(rv: Review, qid: str, expect: str | None = None) -> dict:
             raise ScrivError(f"No ask {qid}")
         if item.get("wording") is None or item.get("applied"):
             raise ScrivError(f"Ask {qid} has no wording to apply.")
+        selection = item["anchor"].get("selection")
+        if selection and not selection["replaceable"]:
+            raise Conflict("This selection covers a wider source block or crosses markup. "
+                           "Select the exact passage again, or edit the source directly.")
         anchor = _apply_wording(rv, item["anchor"], item["wording"], writes, "The passage has been edited since "
                                 "the answer was written, so its wording was not applied. Edit the text yourself.")
         item.update({"applied": record.now(), "anchor": anchor, "asked_on": item["anchor"]["exact"]})
+        if selection:
+            item["asked_selection"] = selection
         writes[str(_asks_path(rv).relative_to(rv.root))] = json.dumps(items, indent=2, ensure_ascii=False)
     return item
+
+
+def answered_asks(rv: Review) -> list[dict]:
+    """The exchanges that travel with this round, including answers from other checkouts."""
+    kept = {a["id"]: a for a in rv.rec.get("asks", [])}
+    kept.update({a["id"]: a for a in read_json(_asks_path(rv), []) if a.get("answer")})
+    return sorted(kept.values(), key=lambda a: a["at"])
 
 
 def archive_asks(rv: Review) -> int:
     """Answered asks join the round record, apart from the comment threads, so
     the human-AI exchange behind a review is kept with it. Returns how many."""
-    kept = {a["id"]: a for a in rv.rec.get("asks", [])}
-    kept.update({a["id"]: a for a in read_json(_asks_path(rv), []) if a.get("answer")})
+    kept = answered_asks(rv)
     if kept:
-        rv.rec["asks"] = sorted(kept.values(), key=lambda a: a["at"])
+        rv.rec["asks"] = kept
     return len(kept)
 
 
 # ---------------------------------------------------------------- direct edits
 
 
-def replace_lines(rv: Review, rel: str, first: int, last: int, new_text: str, file_rev: str | None = None) -> None:
+def edit_context(rv: Review) -> dict:
+    return {"project": str(rv.root.resolve()), "round": rv.id, "phase": rv.status, "person": me(rv.root),
+            "turn": len(handovers(rv.rec)), "base": rv.rec["round"]["base"]}
+
+
+def replace_lines(rv: Review, rel: str, first: int, last: int, new_text: str, file_rev: str | None = None,
+                  *, context: dict | None = None) -> None:
     """Replace lines first..last (1-based, inclusive) of a manuscript file,
     if the file is still at `file_rev`."""
     if rv.status == "closed":
@@ -1601,6 +1750,9 @@ def replace_lines(rv: Review, rel: str, first: int, last: int, new_text: str, fi
         raise ScrivError(f"{rel} is not a manuscript file")
     with transaction(rv.root, file_rev, [rel]) as writes:
         rv.reload()
+        if context is not None and (context != edit_context(rv)
+                                    or gitutil.current_branch(rv.root) != BRANCH_PREFIX + rv.id):
+            raise StaleRevision("The manuscript, round or acting identity changed during editing.")
         if rv.status not in ("open", "returned"):
             raise ScrivError("This round is closed." if rv.status == "closed" else
                              "The text is the authors' while you sign off; comment, or contest a decision, instead.")
@@ -1611,17 +1763,22 @@ def replace_lines(rv: Review, rel: str, first: int, last: int, new_text: str, fi
             raise ScrivError("Those lines are no longer in the file; reload.")
         tail = "\n" if lines[last - 1].endswith("\n") and not new_text.endswith("\n") else ""
         lines[first - 1 : last] = [new_text + tail]
-        writes[rel] = "".join(lines)
+        writes[rel] = _source_text(rv.root / rel, "".join(lines))
 
 
 def summary(rv: Review) -> dict:
     cs = changes(rv) if rv.status != "open" else []
+    live = Counter(c["state"] for c in live_changes(rv))
     ts = threads(rv)
     count = lambda xs, k, v: sum(1 for x in xs if x[k] == v)  # noqa: E731
+    frozen = {s: count(cs, "state", s) for s in ("pending", "accepted", "rejected", "superseded")}
     return {
         "round": rv.rec["round"],
         "rev": rv.rev(),
-        "changes": {s: count(cs, "state", s) for s in ("pending", "accepted", "rejected", "superseded")},
+        "changes": frozen,
+        "frozen_changes": frozen,
+        "live_changes": {"pending": live["pending"], "kept": live["accepted"],
+                         "undoable_rejections": live["rejected"], "unavailable": live["unavailable"]},
         "threads": {"open": count(ts, "status", "open"), "resolved": count(ts, "status", "resolved"),
                     "orphaned": sum(1 for t in ts if t["where"]["state"] != "ok")},
         "drafts": len(drafts(rv)) if rv.status == "open" else 0,

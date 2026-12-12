@@ -6,7 +6,8 @@
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const doc = $("#doc"), follow = $("#follow");
-const link = new BroadcastChannel("scrivmark-follow");
+const projectBase = location.pathname.replace(/\/read$/, "");
+const link = new BroadcastChannel("scrivmark-follow:" + projectBase);
 let key = null, busyTimer = null;
 
 try { follow.checked = localStorage.getItem("scrivmark-follow") !== "off"; } catch { /* storage may be blocked */ }
@@ -39,7 +40,7 @@ async function load() {
   busy(true);
   let st;
   try {
-    const r = await fetch("/api/clean");
+    const r = await fetch(projectBase + "/api/clean");
     st = await r.json();
     if (!r.ok) throw new Error(st.error || `HTTP ${r.status}`);
   } catch (e) {
@@ -82,7 +83,7 @@ doc.addEventListener("click", e => {
   link.postMessage({ from: "read", kind: "go", file: b.dataset.file, line: spans(b)[0] });
 });
 
-const es = new EventSource("/api/events");
+const es = new EventSource(projectBase + "/api/events");
 es.onmessage = () => load();
 es.onopen = () => { $("#conn").hidden = true; };
 es.onerror = () => { $("#conn").hidden = false; };

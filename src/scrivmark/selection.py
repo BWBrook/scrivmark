@@ -11,7 +11,7 @@ import re
 import string
 
 from . import latex
-from .textdiff import tokens
+from .textdiff import pairs, tokens
 
 GENERATED = {"fnref", "cite", "ref", "math"}
 TYPOGRAPHY = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
@@ -131,7 +131,7 @@ def map_selection(src: str, text: str, before: str = "", tex: bool | dict[str, s
     """
     plain, spans = _plain(src, tex)
     sel = _norm(text)
-    if len(sel) < 2:
+    if not sel:
         return None
     hits = [m.start() for m in re.finditer(f"(?={re.escape(sel)})", plain)]  # overlapping occurrences too
     if len(hits) > 1 and before:
@@ -142,3 +142,15 @@ def map_selection(src: str, text: str, before: str = "", tex: bool | dict[str, s
         return None
     i = hits[0]
     return spans[i][0], spans[i + len(sel) - 1][1]
+
+
+def details(src: str, text: str, hit: tuple[int, int] | None, tex: bool | dict[str, str] = False) -> dict:
+    """A discussion can point at a block, but an edit needs exact source boundaries."""
+    confidence = "block"
+    if hit:
+        s, e = hit
+        crosses = any((s <= a < e) != (s < b <= e) for a, b, _ in pairs(src, tex is not False))
+        plain, _ = _plain(src[s:e], tex)
+        confidence = "unbalanced" if crosses or _norm(plain) != _norm(text) else "exact"
+    return {"rendered": text, "confidence": confidence,
+            "replaceable": confidence == "exact" and PLACEHOLDER not in text}

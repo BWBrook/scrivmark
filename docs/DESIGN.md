@@ -1,6 +1,6 @@
 # scrivmark design
 
-Status: design locked 3 November 2026; this document tracks what is built (16 November 2026, version 0.12).
+The initial design dates from 3 November 2026. The update below supersedes the original implementation notes.
 
 scrivmark lets a reviewer and an author do the whole tracked-changes-and-comments
 cycle of manuscript review on Markdown, Quarto and LaTeX sources, without Word, HTML
@@ -8,6 +8,32 @@ exports or any reconstruction of edits from a rendered format. A local viewer
 renders the manuscript readably, with redline and margin threads, beside the
 chat of a Claude Code or Codex session; the agent works on the same files
 through a CLI.
+
+## Review integrity on main (12 December 2026)
+
+The Hub routes each project to its own viewer. A checkout still has one
+active Git branch. Browser decisions carry the revision from the displayed
+control. A source editor also checks the file bytes, project, base commit,
+turn, phase and identity. A discussion may refer to a wider block than the
+rendered selection. Applying wording requires exact, balanced boundaries.
+
+A live edit's identity uses its base location, proposed wording and move
+destination where applicable. Its ordinal is for display. Keeping one is
+local to the reviewer. Return freezes a fresh catalogue for the author. A
+bulk decision maps pending changes once and applies disjoint restorations
+per file. A whole-file rejection verifies each affected path again.
+
+Preflight builds a prospective tree using a temporary Git index. Confirmation
+binds the project, round revision, branch tips, index, working tree, options
+and destination. A local transition receipt records the intended tree and
+record through publication. Retry checks that receipt. Close verifies a
+GitHub merge against the fetched target. The Hub inbox reads local records
+and the last fetched refs without making a network request.
+
+Original and Compare materialise the selected sources and citation inputs in
+temporary directories. They resolve local figures against the selected tree
+and disclose missing inputs. Offline import uses the same plan for preview
+and execution. With a known starting revision it uses a three-way text merge.
 
 ## Implementation status (16 November 2026, version 0.12)
 
@@ -25,7 +51,7 @@ tutorial and the agent guide; tagged releases with an update check in
 
 Not yet built, though described below: rendering `.qmd` through Quarto
 itself, with freeze-cache code outputs (`.qmd` renders with pandoc for now);
-`scrivmark inbox`; `_quarto.yml` chapter order in `init`; the viewer starting
+a CLI equivalent of the Hub inbox; `_quarto.yml` chapter order in `init`; the viewer starting
 itself on `start` and `open`. The HTML clean-up is a stdlib
 allowlist plus a Content Security Policy, not `nh3`. Supported platforms are
 Linux, macOS and WSL; the file lock uses `fcntl`, so native Windows is not

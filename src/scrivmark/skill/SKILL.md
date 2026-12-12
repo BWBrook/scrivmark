@@ -31,6 +31,29 @@ command you remember is refused. Each entry is a change that can break a habit,
 a script or a note in a project's own instructions, with what to do instead.
 Rounds already returned are never affected: their record is frozen.
 
+- **Unreleased on main.** Check `scrivmark return --help` for `--confirm`
+  before using these options with an installed copy.
+  - Inspect `status --json` for `live_changes` and `frozen_changes`. During an
+    open review `changes --json` lists live edits with `stage: live`, `action`
+    and a stable `key`. The display IDs (`e1` etc.) can move. A kept edit
+    still goes to the author. The author uses `accept` and `reject` on frozen
+    `c1` etc. after return. Use `--expect` with the revision inspected.
+  - Preview `return`, `respond`, `close` and `abandon` with `--dry-run --json`.
+    Check `paths`, `outside`, `history_only`, `target_paths`, `destination`,
+    `publication` and `asks` where present. Check the manuscript and Git diff
+    too. To proceed, rerun the same command and options with
+    `--confirm TOKEN` in place of `--dry-run`, using `confirmation` from that
+    preview. Scrivmark requires confirmation for outside files. Refresh the
+    preview on drift. `resumed` identifies an interrupted operation whose
+    saved record and tree still match. From the author branch, use
+    `close ROUND` to finish pushing an interrupted local merge.
+  - For an offline import, use `--from-ref REF` when you know which Git
+    version the collaborator edited. Check `mapping`, `base_commit` and
+    `conflicts` before using `--confirm`. Without a starting revision each
+    upload replaces its destination.
+  - `answer` uses `SCRIVMARK_AGENT` unless `--by` overrides it. Dismissed
+    answers travel with the round. Check `selection.replaceable` before
+    proposing a one-click replacement.
 - **0.13.0.** New commands, nothing removed:
   - `scrivmark compare OLD [NEW]` previews a read-only redline between two git
     refs or a local offline-edited file (`--html`, `--json`).
@@ -141,7 +164,7 @@ it back.
 ```bash
 scrivmark status --json      # round, phase, counts, revision; author is null until the author opens the returned round
 scrivmark threads --json     # comments, with anchors and where they sit now
-scrivmark changes --json     # after return: each change, its id and state
+scrivmark changes --json     # live edits while open, frozen proposals after return
 scrivmark drafts --json      # reviewer phase: drafts awaiting triage
 scrivmark news --json        # what the other side did in its last turn
 ```
@@ -244,8 +267,9 @@ the side's initials, so the record says which agent did what.
   pass `--expect` with the revision the reviewer saw (`rev` from
   `scrivmark status --json`), so drafts changed since are not kept unseen.
 - **"Look at my selection."** Run `scrivmark selection --json`. It gives the
-  file, lines and exact source text the human has selected. If `stale` is
-  true, say so and ask them to reselect.
+  displayed selection (`rendered`), source (`exact`), file, lines and mapping
+  confidence (`selection.confidence`). A discussion anchor can span a whole
+  block. If `stale` is true, ask the human to reselect.
 - **References.** Entries in the rendered reference list map to their entries
   in the bibliography files, so comments, asks and selections there point at
   `refs.bib` (or the CSL YAML or JSON). If the bibliography is exported from a
@@ -258,10 +282,10 @@ the side's initials, so the record says which agent did what.
   answer appears on its card, and the human can turn it into a comment for the
   author with one click, so write answers that could stand as such a comment.
   Mention anything longer in the chat too. If the answer implies a wording
-  change, add `--wording "replacement for the asked-about passage"`; the card
-  then offers "Apply wording", so no separate draft is needed. Leave
-  dismissing to the human. Answered asks are archived in the round record
-  when the round is returned or closed, as part of the published exchange.
+  change and `anchor.selection.replaceable` is true, add `--wording` with
+  replacement source for the exact passage. Otherwise discuss the change in
+  the answer. Leave dismissal to the human. Answered questions and answers
+  enter the review record at handover even if dismissed.
 - **Dictated comments and edits.** When the reviewer tells you what to say,
   use `scrivmark comment` without `--draft`; it is signed as theirs. When they
   ask for a change, edit the source file directly. That edit *is* the
@@ -359,11 +383,9 @@ Do not edit the files; `close` and `return` refuse while a hand edit is there.
     offline-edited file (`scrivmark compare edited.md [--target paper.md]
     [--base main]`) and the manuscript, changing nothing on disk.
   - `scrivmark import FILE... [--as "Name"] [--branch main] [--into-current]
-    [--dry-run] [--json]` turns offline-edited `.md`/`.qmd`/`.tex` file(s) from
-    a collaborator or external editor into live tracked changes on a new (or
-    current open) review round, normalizing CRLF/BOM automatically. Always run
-    `--dry-run --json` first if you want to inspect the change count before
-    creating a branch.
+    [--from-ref REF] [--dry-run] [--json]` imports prose and bibliography
+    files. Preview the exact target branch or working round and confirm as
+    above. `backup` locates any saved copies of replaced working files.
 
 ## Conflicts and refusals
 
@@ -374,10 +396,11 @@ it was about, and will not apply a draft's or ask's wording to either. If the
 human tells you where it belongs, `scrivmark reattach <thread> <file>
 --quote "..."` moves it there.
 
-`accept --all` and `reject --all` decide one change at a time. If one is
-refused, the command stops there and reports, also in `--json`, which it
-`done`, which `failed` and why, which `remaining` were not attempted, and the
-new `rev`. Read that before retrying; the done ones stay done.
+`accept --all` and `reject --all` work from one snapshot and write each file
+once. On a conflict the CLI stops at the first refusal. Inspect `done`,
+`failed`, `remaining` and `rev` in the JSON response before retrying. Earlier
+decisions stand. A whole-file rejection checks both paths of a rename and the
+returned content. Use Git for recovery of a rejected file.
 
 scrivmark refuses rather than guess: an ambiguous quote, a change it cannot
 locate exactly, a stale revision, untracked files at `return` or `close`.

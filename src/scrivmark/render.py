@@ -9,13 +9,20 @@ that fails, the old block is shown struck through above the new one.
 
 import json
 import re
-from html import escape, unescape
-from functools import lru_cache
 import secrets
+import shutil
+from dataclasses import replace
+from functools import lru_cache
+from html import escape, unescape
+from html.parser import HTMLParser
 from importlib.resources import files
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import unquote, urlsplit
 
-from . import gitutil, latex, sanitize
+import yaml
+
+from . import config, figures, gitutil, latex, sanitize
 from .blocks import HIDDEN, LATEX_LUA, PANDOC_FROM, fence_for, guarded_segments, line_of, pandoc_json, run_pandoc
 from .config import Manuscript
 from .textdiff import Op, Unit, align
@@ -35,11 +42,12 @@ def _attrs(**kv) -> str:
 
 
 class _Builder:
-    def __init__(self, fence: str, rel: str, cur: str, nonce: str, defs: str = "", includes=None):
+    def __init__(self, fence: str, rel: str, cur: str, nonce: str, defs: str = "", includes=None, document=None):
         self.fence, self.rel, self.cur, self.nonce = fence, rel, cur, nonce
         self.tex = latex.is_tex(rel)
         self.defs = defs
         self.includes = includes
+        self.document = document
         self.parts: list[str] = [self.defs + "\n\n"] if self.tex else []
         self.checks: list[tuple[int, str, str, str, str]] = []
         self.spans: dict[int, tuple[int, int, int]] = {}
@@ -65,11 +73,11 @@ class _Builder:
             else:
                 a, z = s, e
             lines = f"{line_of(self.cur, a)}-{line_of(self.cur, max(a, z - 1))}"
-            attrs = _attrs(file=self.rel, lines=lines, c=change, n=self.nonce)
+            attrs = _attrs(file=self.rel, lines=lines, c=change, n=self.nonce, document=self.document)
             return f"{self.fence} {{{classes} {attrs}}}\n{self._src(text)}\n\n{self.fence}\n\n"
 
         out: list[str] = []
-        if not (self.tex and self.includes):
+        if not (self.tex and self.includes) or re.match(r"^\s*\\begin\{(verbatim\*?|Verbatim|lstlisting|minted)\}", body):
             return [div(body, 0, len(body))]
         pos, late = 0, []
         for a, z, name in latex.input_spans(body):
@@ -96,12 +104,24 @@ class _Builder:
 
     def old(self, body: str, change: str | None, moved: bool = False) -> None:
         if body.strip():
-            attrs = _attrs(file=self.rel, c=change, n=self.nonce)
+            attrs = _attrs(file=self.rel, c=change, n=self.nonce, document=self.document)
             self.parts.append(f"{self.fence} {{.scrv-old{' .scrv-from' if moved else ''} {attrs}}}\n{self._src(_historical(body, self.tex))}\n\n{self.fence}\n\n")
 
     def yaml(self, seg, first_file: bool) -> None:
         if first_file and seg.kind == "yaml":
-            self.parts.append(self.cur[seg.b0 : seg.b1] + "\n\n")
+            header = self.cur[seg.b0 : seg.b1]
+            self.parts.append(header + "\n\n")
+            try:
+                fields = yaml.compose(header.rsplit("\n", 1)[0], Loader=yaml.SafeLoader)
+            except yaml.YAMLError:
+                return
+            if isinstance(fields, yaml.MappingNode):
+                for key, value in fields.value:
+                    if key.value == "abstract":
+                        first = key.start_mark.line + 1
+                        last = max(first, value.end_mark.line + int(value.end_mark.column > 0))
+                        attrs = _attrs(file=self.rel, lines=f"{first}-{last}", n=self.nonce)
+                        self.parts.append(f"{self.fence} {{.scrv-b .scrv-abstract {attrs}}}\n\n{self.fence}\n\n")
 
     def inline(self, seg, marks: list[tuple[Unit, str | None]]) -> None:
         spliced, reverted = _splice(self.cur, seg.b0, seg.b1, marks, self.nonce, self.tex)
@@ -115,7 +135,7 @@ class _Builder:
         for i in sorted(_verify(self.checks, self.fence, self.nonce, self.defs), reverse=True):
             pos, _, current, reverted, cids = self.checks[i]
             count, b0, b1 = self.spans[pos]
-            old = _attrs(file=self.rel, c=cids, n=self.nonce)
+            old = _attrs(file=self.rel, c=cids, n=self.nonce, document=self.document)
             self.parts[pos : pos + count] = [
                 f"{self.fence} {{.scrv-old {old}}}\n{self._src(_historical(reverted, self.tex))}\n\n{self.fence}\n\n",
                 *self._emit(current, "scrv-b scrv-ins-block", b0, b1)]
@@ -277,76 +297,264 @@ def _author_view(b: _Builder, pending: Pending, first: bool) -> None:
         old_once(p)
 
 
+def issue(coverage: dict, kind: str, message: str, file: str, line: int = 1) -> None:
+    item = {"kind": kind, "message": message, "file": file, "line": line}
+    if item not in coverage.setdefault("issues", []):
+        coverage["issues"].append(item)
+
+
+def dependencies(ms: Manuscript, text: str | None) -> Manuscript:
+    """Respect the manuscript's YAML when no bibliography or style was configured."""
+    if not text or latex.is_tex(ms.files[0]) or not text.startswith("---"):
+        return ms
+    header = re.match(r"^---[ \t]*\n(.*?)^(?:---|\.\.\.)[ \t]*$", text, re.M | re.S)
+    if not header:
+        return ms
+    try:
+        data = yaml.compose(header[1], Loader=yaml.SafeLoader)
+    except yaml.YAMLError:
+        return ms
+    if not isinstance(data, yaml.MappingNode):
+        return ms
+    bib = ms.bibliography
+    csl = ms.csl
+    for key, value in data.value:
+        if key.value == "bibliography" and not bib:
+            entries = value.value if isinstance(value, yaml.SequenceNode) else [value]
+            bib = [config.inside(ms.root, item.value, "Bibliography") for item in entries
+                   if isinstance(item, yaml.ScalarNode) and item.value]
+        if key.value == "csl" and not csl and isinstance(value, yaml.ScalarNode) and value.value:
+            csl = config.inside(ms.root, value.value, "CSL style")
+    return replace(ms, bibliography=bib, csl=csl)
+
+
+def _texts(root, ms, overrides):
+    sources = {}
+    for rel in ms.files:
+        path = root / rel
+        sources[rel] = (overrides[rel] if overrides and rel in overrides else
+                        path.read_text() if path.is_file() else None)
+    return sources
+
+
 def manuscript_markdown(root: Path, ms: Manuscript, nonce: str, base: str | None = None,
                         pending: dict[str, Pending] | None = None,
                         overrides: dict[str, str | None] | None = None,
-                        old_overrides: dict[str, str] | None = None) -> str:
+                        old_overrides: dict[str, str] | None = None, *, coverage: dict | None = None) -> str:
     """The wrapped Markdown for the whole manuscript. With `base` and no
     `pending`, the redline is everything changed since `base` (reviewer view);
     with `pending`, it is those frozen changes only (author view). `overrides`
     and `old_overrides` substitute file text for Original or Compare views."""
-    built: dict[str, list[str]] = {}
-    included: set[str] = set()
-    root_defs = ""
+    report = coverage if coverage is not None else {}
+    sources = _texts(root, ms, overrides)
+    roots = {r for r, text in sources.items() if latex.is_tex(r) and text and latex.is_root(text)}
+    rendered = set()
+    detached = set()
 
-    def includes(parent: str, name: str) -> str | None:
-        child = latex.resolve_input(root, parent, name)
-        if child in ms.files and child != parent:
-            included.add(child)
-            return child
-        return None
+    def child(document, parent, name):
+        rel = latex.resolve_input(root, parent, name, document)
+        if rel and sources.get(rel) is not None:
+            return rel
+        text = sources[parent]
+        at = next((a for a, _, n in latex.input_spans(text) if n == name), 0)
+        issue(report, "include", f"Cannot resolve included source {name}.", parent, line_of(text, at))
 
-    for idx, rel in enumerate(ms.files):
-        if overrides is not None and rel in overrides:
-            cur = overrides[rel]
-            if cur is None:
-                built[rel] = [f"::: {{.scrv-missing}}\n*{rel} is not present in this version.*\n:::\n\n"]
-                continue
-        else:
-            path = root / rel
-            if not path.exists():
-                built[rel] = [f"::: {{.scrv-missing}}\n*{rel} has been deleted.*\n:::\n\n"]
-                continue
-            cur = path.read_text()
-        if old_overrides is not None and rel in old_overrides:
-            old = old_overrides[rel]
-        else:
-            old = (gitutil.show(root, base, rel) or "") if base else None
-        defs = ""
-        if latex.is_tex(rel):
-            if latex.is_root(cur):
-                root_defs = latex.defs_block(cur, nonce)
-            defs = latex.defs_block(cur, nonce) if latex.preamble(cur) or not root_defs else root_defs
-        b = _Builder(fence_for(cur + (old or "")), rel, cur, nonce, defs, includes)
+    def expand(document, parent, code, seen):
+        parts, pos = [], 0
+        for a, z, name in latex.input_spans(code):
+            parts.append(code[pos:a])
+            pos = z
+            rel = child(document, parent, name)
+            if rel in seen:
+                issue(report, "include", f"Circular include of {rel}.", parent)
+            elif rel:
+                rendered.add(rel)
+                parts.append(expand(document, rel, sources[rel], seen + (rel,)))
+        return "".join(parts) + code[pos:]
+
+    def emit(document, rel, defs, seen):
+        rendered.add(rel)
+        cur = sources[rel]
+        if cur is None:
+            issue(report, "missing", f"Cannot display missing source {rel}.", rel)
+            return f"::: {{.scrv-missing}}\n*{rel} is not present in this version.*\n:::\n\n"
+        old = (old_overrides or {}).get(rel)
+        if base and (not old_overrides or rel not in old_overrides):
+            old = gitutil.show(root, base, rel) or ""
+        if latex.is_tex(rel) and not defs:
+            header = expand(document, rel, latex.preamble(cur), seen)
+            defs = latex.defs_block(header + "\n\\begin{document}\n", nonce)
+        b = _Builder(fence_for(cur + (old or "")), rel, cur, nonce, defs,
+                     lambda p, n: child(document, p, n), document if defs else None)
         if pending is not None:
-            _author_view(b, pending.get(rel, []), idx == 0)
+            _author_view(b, pending.get(rel, []), rel == ms.files[0])
         else:
-            _reviewer_view(b, old, idx == 0)
-        built[rel] = b.finish()
-
-    def emit(rel: str, seen: tuple[str, ...]) -> list[str]:
+            _reviewer_view(b, old, rel == ms.files[0])
         out = []
-        for part in built.get(rel, []):
+        for part in b.finish():
             m = INCLUDE_RE.fullmatch(part)
             if not m:
                 out.append(part)
-            elif m.group(1) not in seen:
-                out.extend(emit(m.group(1), seen + (m.group(1),)))
-                if latex.is_tex(rel):
-                    out.append(built[rel][0])
-        return out
+            elif m.group(1) in seen:
+                issue(report, "include", f"Circular include of {m.group(1)}.", rel)
+            else:
+                out.append(emit(document, m.group(1), defs, seen + (m.group(1),)))
+                out.append(defs + "\n\n")
+        return "".join(out)
 
-    return "".join(p for rel in ms.files if rel not in included for p in emit(rel, (rel,)))
+    out = []
+    for rel in ms.files:
+        if rel in roots or not latex.is_tex(rel) or (not roots and rel not in rendered):
+            out.append(emit(rel, rel, "", (rel,)))
+    for rel in ms.files:
+        if rel not in rendered:
+            detached.add(rel)
+            issue(report, "detached", "Source is outside the assembled document.", rel)
+            out.append(f"::: {{.detached}}\n**Detached source** — {rel}\n:::\n\n")
+            out.append(emit(rel, rel, "", (rel,)))
+    report["sources"] = [{"file": rel, "blocks": 0, "detached": rel in detached} for rel in ms.sources]
+    return "".join(out)
 
 
 def render(root: Path, ms: Manuscript, base: str | None = None,
            pending: dict[str, Pending] | None = None,
            overrides: dict[str, str | None] | None = None,
-           old_overrides: dict[str, str] | None = None) -> tuple[str, str]:
+           old_overrides: dict[str, str] | None = None, *, coverage: dict | None = None,
+           previous: Manuscript | None = None, embed=None) -> tuple[str, str]:
     nonce = secrets.token_hex(8)
-    md = manuscript_markdown(root, ms, nonce, base, pending, overrides=overrides, old_overrides=old_overrides)
-    html, warnings = to_html(root, ms, md, nonce)
-    return sanitize.clean(_tag_references(html, bib_entries(root, ms))), warnings
+    report = coverage if coverage is not None else {}
+    report.setdefault("issues", [])
+    report["title"] = ms.title
+    texts = _texts(root, ms, overrides)
+    if not embed:
+        ms = dependencies(ms, texts[ms.files[0]])
+    md = manuscript_markdown(root, ms, nonce, base, pending, overrides=texts, old_overrides=old_overrides,
+                             coverage=report)
+    for dep in ms.bibliography + ([ms.csl] if ms.csl else []):
+        if not (root / dep).is_file():
+            issue(report, "missing", f"Missing reference dependency {dep}.", dep)
+    available = replace(ms, bibliography=[b for b in ms.bibliography if (root / b).is_file()],
+                        csl=ms.csl if ms.csl and (root / ms.csl).is_file() else None)
+    html, warnings = to_html(root, available, md, nonce, previous)
+    html = sanitize.clean(_tag_references(html, bib_entries(root, available)))
+    check = _Coverage(ms, report, embed, warnings, texts)
+    check.feed(html)
+    check.close()
+    for item in report["issues"]:
+        lines = check.lines(item["file"])
+        if 0 < item["line"] <= len(lines):
+            item["excerpt"] = lines[item["line"] - 1][:240]
+        if item["message"] not in warnings:
+            warnings += f"{item['file']}:{item['line']} {item['message']}\n"
+    return check.embedded(html), warnings
+
+
+class _Coverage(HTMLParser):
+    """Inspect the final, sanitised output, including citation and figure resolution."""
+    def __init__(self, ms, report, embed, warnings, texts):
+        super().__init__()
+        self.ms, self.report, self.embed = ms, report, embed
+        self.sources = {x["file"]: x for x in report["sources"]}
+        self.unresolved = set(re.findall(r"citation (\S+) not found", warnings))
+        self.images = []
+        self.context = []
+        self.block = None
+        self.old = False
+        self.paths = None
+        self.texts, self.split = texts, {}
+
+    def lines(self, rel):
+        if rel not in self.split:
+            self.split[rel] = (self.texts.get(rel) or "").splitlines()
+        return self.split[rel]
+
+    def warn(self, kind, message, needle=None):
+        rel, start = (self.block["file"], self.block["start"]) if self.block else (self.ms.files[0], 1)
+        if self.block and needle and self.block["end"] > start:
+            lines = self.lines(rel)[start - 1:self.block["end"]]
+            start += next((i for i, line in enumerate(lines) if needle in line), 0)
+        issue(self.report, kind, message, rel, start)
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        classes = a.get("class", "").split()
+        if tag in ("div", "span", "section"):
+            self.context.append((self.block, self.old))
+            self.old |= "scrv-old" in classes or "scrv-del" in classes
+            if "scrv-b" in classes and a.get("data-file") in self.sources:
+                rel = a["data-file"]
+                first, last = map(int, a["data-lines"].split("-"))
+                self.sources[rel]["blocks"] += 1
+                self.block = {"file": rel, "start": first, "end": last, "empty": True}
+        if not self.old:
+            if "scrv-unresolved" in classes:
+                name = a.get("title", "")
+                self.warn("reference", f"Unresolved cross-reference {name}.", name.removeprefix("sec-"))
+            if "scrv-unexpanded" in classes:
+                self.warn("macro", "LaTeX could not be expanded. Check the source shown here.")
+            for key in a.get("data-cites", "").split():
+                if key in self.unresolved:
+                    self.warn("citation", f"citation {key} not found", key)
+        if tag in ("img", "math", "hr", "table", "svg") and self.block:
+            self.block["empty"] = False
+        if tag == "img" and "src" in a:
+            self.image(a["src"])
+
+    def handle_data(self, data):
+        if self.block and data.strip() and not self.old:
+            self.block["empty"] = False
+
+    def handle_endtag(self, tag):
+        if tag in ("div", "span", "section") and self.context:
+            parent, old = self.context.pop()
+            if self.block and self.block is not parent and self.block["empty"]:
+                src = self.lines(self.block["file"])[self.block["start"] - 1:self.block["end"]]
+                text = "\n".join(src).strip()
+                if text and not re.match(r"^(?:\[[^]]+\]:|\\(?:maketitle|label|bibliography\w*|printbibliography|"
+                                          r"(?:re)?newcommand|providecommand|def|input|include|clearpage|newpage)\b)", text):
+                    self.warn("empty", "A source block produced no visible text.")
+            self.block, self.old = parent, old
+
+    def image(self, url):
+        if self.embed:
+            src, error = self.embed(url, self.old)
+            tag = self.get_starttag_text()
+            self.images.append((self.getpos(), tag, tag.replace(f'src="{escape(url)}"', f'src="{src}"', 1)
+                                if src else f'<span class="scrv-missing">{escape(error)}</span>'))
+            if error:
+                self.warn("figure", error, Path(url).name)
+        elif not self.old and url.startswith(("/files/", "/png/")):
+            rel = unquote(urlsplit(url).path).split("/", 2)[-1]
+            if url.startswith("/png/"):
+                rel = rel.removesuffix(".png")
+            if self.paths is None:
+                self.paths = latex.graphics_paths(self.ms.root, self.ms.files)
+            path = figures.locate(self.ms.root, rel, self.paths)
+            image = figures.resolve(self.ms.root, path)
+            if image is None:
+                self.warn("figure", f"Figure unavailable ({rel}).", Path(rel).name)
+            elif image.suffix.lower() in (".pdf", ".eps"):
+                tools = ["pdftocairo"] + (["epstopdf"] if image.suffix.lower() == ".eps" else [])
+                for tool in tools:
+                    if not shutil.which(tool):
+                        self.warn("figure", f"Displaying {rel} requires {tool}.", Path(rel).name)
+        elif not self.old and url.startswith("/scrv-tikz/"):
+            failed = tikz_cache(self.ms.root) / (Path(url).stem + ".failed")
+            if failed.is_file():
+                self.warn("figure", failed.read_text())
+            elif not shutil.which("pdflatex") or not shutil.which("pdftocairo"):
+                self.warn("figure", "Displaying TikZ requires pdflatex and pdftocairo.")
+
+    def embedded(self, html):
+        if not self.images:
+            return html
+        offsets = [0, *(m.end() for m in re.finditer("\n", html))]
+        out, start = [], 0
+        for (row, col), tag, replacement in self.images:
+            pos = offsets[row - 1] + col
+            out.extend((html[start:pos], replacement))
+            start = pos + len(tag)
+        return "".join(out) + html[start:]
 
 
 BIB_KEY = re.compile(r"\s*@(\w+)\s*[{(]\s*([^,\s]+)\s*,")
@@ -463,7 +671,8 @@ def _math_flag() -> str:
     return "--math-method=mathml" if "--math-method" in help_text else "--mathml"
 
 
-def to_html(root: Path, ms: Manuscript, markdown: str, nonce: str) -> tuple[str, str]:
+def to_html(root: Path, ms: Manuscript, markdown: str, nonce: str,
+            previous: Manuscript | None = None) -> tuple[str, str]:
     if any(latex.is_tex(f) for f in ms.files):
         latex.require_reader()
     cmd = [
@@ -474,12 +683,22 @@ def to_html(root: Path, ms: Manuscript, markdown: str, nonce: str) -> tuple[str,
         "--lua-filter", str(ASSETS / "citations.lua"), "--metadata", f"scrv-cites={cite_cache(root)}",
         "--metadata", "link-citations=true", "--metadata", "pagetitle=scrivmark",
         "--metadata", "reference-section-title=References", "--metadata", f"scrv-nonce={nonce}",
+        "--metadata", f"scrv-bib={'provided' if ms.bibliography else 'none'}",
+        "--metadata", f"scrv-style={'provided' if ms.csl else 'none'}",
     ]
     for bib in ms.bibliography:
         cmd += ["--bibliography", str(root / bib)]
     if ms.csl:
         cmd += ["--csl", str(root / ms.csl)]
-    proc = run_pandoc(cmd, markdown, cwd=root)
+    if previous:
+        deps = {"bibliography": [str(previous.root / b) for b in previous.bibliography],
+                "csl": str(previous.root / previous.csl) if previous.csl else None}
+        with NamedTemporaryFile("w", suffix=".json") as metadata:
+            json.dump({"scrv-previous-" + nonce: deps}, metadata)
+            metadata.flush()
+            proc = run_pandoc(cmd + ["--metadata-file", metadata.name], markdown, cwd=root)
+    else:
+        proc = run_pandoc(cmd, markdown, cwd=root)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr)
     return proc.stdout, proc.stderr

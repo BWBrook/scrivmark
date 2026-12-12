@@ -22,7 +22,12 @@ const OPAQUE = "span.citation, a.scrv-xref, math, .scrv-unresolved, a.footnote-r
 const HISTORICAL = ".scrv-del, .scrv-old, .edit";
 const PLACEHOLDER = "￼";
 
-history.replaceState(null, "", "/");
+const projectBase = location.pathname.replace(/\/$/, "");
+const jump = new URLSearchParams(location.search);
+history.replaceState(null, "", location.pathname);
+$("a[href='/read']").href = projectBase + "/read";
+$("a[target='scrivmark-read']").target += projectBase;
+$("#qsummary").href = projectBase + "/api/summary";
 
 // Shown after a short delay, so quick requests don't flash it, and hidden after
 // another, so a save followed by the page refresh reads as one piece of work.
@@ -54,7 +59,7 @@ async function api(path, body, label) {
   };
   const end = working(label || (body === undefined ? "Updating the page…" : "Saving…"));
   try {
-    const r = await fetch(path, opts);
+    const r = await fetch(projectBase + path, opts);
     const j = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
     if (!r.ok) throw Object.assign(new Error(j.error || "Something went wrong"), j);
     return j;
@@ -87,7 +92,7 @@ function notice(msg, ms, action) {
 let workTimer = null;
 const touched = new Set();
 
-function workKey() { return S.st && S.st.round ? `scrivmark-work:${S.st.round.id}` : null; }
+function workKey() { return S.st && S.st.round ? `scrivmark-work:${S.st.project.path}:${S.st.round.id}` : null; }
 
 // Several tabs may be open on one round, so only the entries this tab has
 // touched are written or removed; another tab's unsent work is left alone.
@@ -146,15 +151,28 @@ function fail(e) {
 
 // ------------------------------------------------------------------ loading
 
+let loading = 0;
 async function load(force = false) {
+  const generation = ++loading;
   let st;
   try { st = await api("/api/state"); } catch (e) {
     notice(e.message);
     if (!S.st) doc.replaceChildren(el("p", { class: "loading" }, `The manuscript could not be loaded: ${e.message}`));
     return;
   }
-  if (!force && st.key === S.key) return;
+  if (generation !== loading || (!force && st.key === S.key)) return;
   if (S.editing) { notice("The manuscript changed elsewhere; the page will refresh when you finish editing."); return; }
+  if (S.st && S.st.key !== st.key) {
+    if (S.popReturn) closePop();
+    if (preflightbox.open && !preflightbox.dataset.busy) {
+      const confirm = $("#pf-body .dlg-acts button:last-child");
+      if (confirm) confirm.disabled = true;
+      if (!$("#pf-stale")) $("#pf-body").prepend(el("div", { id: "pf-stale", class: "dlg-warn" },
+        "The round changed. Check the updated preview before confirming. ",
+        el("button", { onclick: () => preflightbox.refresh?.() }, "Refresh preview")));
+    }
+    if (S.compare?.offlinePayload) S.compare.stale = true;
+  }
   const keep = scrollAnchor();
   const round = r => (r && r.round ? r.round.id : null);
   const proj = r => (r && r.project ? r.project.path : null);
@@ -162,7 +180,10 @@ async function load(force = false) {
   const fresh = switchedProj || round(S.st) !== round(st);
   if (fresh && S.st) {
     saveWork(true); S.compose = {}; S.popDraft = null; S.edits = {}; touched.clear(); closePop();
-    if (switchedProj) { S.compare = null; $("#comparebar").hidden = true; }
+    S.compare = null; $("#comparebar").hidden = true;
+    CMP.files = [];
+    if (preflightbox.open) preflightbox.close();
+    if (comparebox.open) comparebox.close();
   }
   S.st = st; S.key = st.key;
   if (fresh) restoreWork();
@@ -192,7 +213,8 @@ const WAITING = {
 };
 
 function byline(by, agent) { return agent ? `${by} · ${agent}` : by; }
-function readonly() { return S.st.mode === "closed" || S.st.mode === "waiting"; }
+function historical() { return !!S.compare || S.markup === "original"; }
+function readonly() { return historical() || S.st.mode === "closed" || S.st.mode === "waiting"; }
 function decisionLine(c) {
   return `${c.state} by ${byline(c.by, c.agent)}${c.because ? `: ${c.because}` : ""}`;
 }
@@ -203,7 +225,7 @@ function newTag() { return el("span", { class: "newtag" }, "new"); }
 
 function pending() { return S.st.changes.filter(c => c.state === "pending"); }
 function acceptedLive() { return S.st.mode === "reviewer" ? S.st.changes.filter(c => c.state === "accepted") : []; }
-function canDecide() { return S.st.mode === "author" || S.st.mode === "reviewer"; }
+function canDecide() { return !historical() && (S.st.mode === "author" || S.st.mode === "reviewer"); }
 
 let autoNext = false;
 try { autoNext = localStorage.getItem("scrivmark-autonext") === "on"; } catch { autoNext = false; }
@@ -228,7 +250,7 @@ function setMarkup(val) {
     if (S.compare) { S.compare = null; $("#comparebar").hidden = true; syncBodyClasses(); }
     closePop();
     tool.hidden = true;
-    if (S.st) showOriginal();
+    if (S.st) draw();
     return;
   }
   if (S.compare) return;
@@ -244,11 +266,13 @@ $("#markup").addEventListener("change", e => setMarkup(e.target.value));
 
 async function showOriginal() {
   if (!S.st) return;
+  const shown = S.st;
   let orig;
   try { orig = await api("/api/original", undefined, "Loading original manuscript…"); }
   catch (e) { fail(e); setMarkup("all"); return; }
-  if (S.markup !== "original") return;
+  if (S.st !== shown || S.markup !== "original" || S.compare || orig.round !== (S.st.round?.id || null)) return;
   S.orig = orig;
+  updateCoverage(orig);
   doc.innerHTML = orig.html;
   margin.replaceChildren();
   $("#hint").hidden = true;
@@ -330,19 +354,31 @@ function draw() {
     return;
   }
   $("#hubhome").hidden = true;
+  document.title = (st.project.title || st.project.name) + " · scrivmark";
+  $("#single-name").textContent = st.hub ? "" : st.project.name;
   $("#mode").textContent = MODE[st.mode];
   $("#mode").className = `badge ${st.mode}`;
   const r = st.round;
   const who = st.me ? ` · you are ${st.me}` : "";
   $("#roundid").textContent = r ? `${r.id} · ${st.mode === "author" ? "from " + r.reviewer.name : "reviewing " + r.author_branch}${who}` : st.branch;
+  $("#roundbtn").disabled = historical();
+  $("#markup").disabled = !!S.compare;
+  if (historical()) {
+    closePop();
+    $("#statement").hidden = $("#hint").hidden = $("#files").hidden = true;
+    $("#counts").textContent = S.compare ? "Compare · read only" : "Original · read only";
+    $("#qdone").parentElement.hidden = $("#qsummary").hidden = true;
+    if (Q.open) drawQueue();
+  } else {
+    $("#qdone").parentElement.hidden = $("#qsummary").hidden = false;
+    updateCoverage(st);
+  }
   if (S.compare) {
-    drawCounts();
     drawCompare();
     return;
   }
   $("#comparebar").hidden = true;
   if (S.markup === "original") {
-    drawCounts();
     showOriginal();
     return;
   }
@@ -366,12 +402,16 @@ function draw() {
       { label: "Manage rounds / persona…", run: () => openRoundBox() });
   } else if (st.warnings.length) notice("pandoc: " + st.warnings.join(" "), 10000);
   requestAnimationFrame(() => {
+    if (historical() || st !== S.st) return;
     buildMargin();
     if (F.open) buildOutline();
     if (Q.open) { drawQueue(); queueStatus(); }
-    if (S.advanceNext) {
-      S.advanceNext = false;
-      const nxt = $("[data-c][tabindex]", doc);
+    if (jump.has("round")) followJump();
+    if (S.advanceNext && !historical()) {
+      const order = S.advanceNext;
+      S.advanceNext = null;
+      const next = order.map(key => st.changes.find(c => (c.key || c.id) === key && c.state === "pending")).find(Boolean);
+      const nxt = next ? $(`[data-c~="${next.id}"][tabindex]`, doc) : $("[data-c][tabindex]", doc);
       if (nxt) { nxt.scrollIntoView({ block: "center", behavior: "smooth" }); nxt.focus({ preventScroll: true }); openDecision(nxt); }
     }
   });
@@ -382,8 +422,8 @@ function drawCounts() {
   const p = pending().length, acc = acceptedLive().length;
   let txt = `${open} open comment${open === 1 ? "" : "s"}`;
   if (st.mode === "reviewer") {
-    const editPart = p ? `${p} tracked edit${p === 1 ? "" : "s"}${acc ? ` (${acc} accepted)` : ""}`
-      : acc ? `${acc} accepted edit${acc === 1 ? "" : "s"}` : "";
+    const editPart = p ? `${p} tracked edit${p === 1 ? "" : "s"}${acc ? ` (${acc} kept)` : ""}`
+      : acc ? `${acc} kept edit${acc === 1 ? "" : "s"}` : "";
     if (editPart) txt = editPart + " · " + txt;
     if (st.drafts.length) txt += ` · ${st.drafts.length} agent draft${st.drafts.length === 1 ? "" : "s"}`;
   }
@@ -404,17 +444,17 @@ function drawCounts() {
     if (p) {
       rows.push(el("div", { class: "hint-row" },
         el("span", { class: "hint-text" },
-          `${p} tracked edit${p === 1 ? "" : "s"} — click any edit inline (or open Items) to accept or reject one by one, or decide all:`),
+          `${p} tracked edit${p === 1 ? "" : "s"} — click any edit inline (or open Items) to keep or reject edits. Kept edits still go to the author.`),
         el("span", { class: "hint-acts" },
-          el("button", { class: "primary", onclick: ev => decideAll("accept", p, shown, ev.currentTarget) }, `Accept all ${p}`),
+          el("button", { class: "primary", onclick: ev => decideAll("accept", p, shown, ev.currentTarget) }, `${st.mode === "reviewer" ? "Keep" : "Accept"} all ${p}`),
           el("button", { class: "danger", onclick: ev => decideAll("reject", p, shown, ev.currentTarget) }, `Reject all ${p}`),
-          acc ? el("button", { onclick: () => undo("all") }, `Undo accepted (${acc})`) : null,
+          acc ? el("button", { onclick: () => undo("all") }, `Show kept edits (${acc})`) : null,
           !st.drafts.length ? el("button", { onclick: () => openPreflight("return") }, "Return review…") : null)));
     } else if (acc) {
       rows.push(el("div", { class: "hint-row" },
-        el("span", { class: "hint-text" }, `${acc} accepted edit${acc === 1 ? "" : "s"} hidden from redline (still included when you return the round).`),
+        el("span", { class: "hint-text" }, `${acc} kept edit${acc === 1 ? "" : "s"} hidden from redline (still included when you return the round).`),
         el("span", { class: "hint-acts" },
-          el("button", { onclick: () => undo("all") }, `Undo accepted (${acc})`),
+          el("button", { onclick: () => undo("all") }, `Show kept edits (${acc})`),
           !st.drafts.length ? el("button", { class: "primary", onclick: () => openPreflight("return") }, "Return review…") : null)));
     }
     if (st.drafts.length) {
@@ -437,7 +477,7 @@ function drawCounts() {
     rows.push(el("div", { class: "hint-row" },
       el("span", { class: "hint-text" }, `${p} tracked change${p === 1 ? "" : "s"} to decide — click any edit inline (or open Items) to accept or reject, or decide all:`),
       el("span", { class: "hint-acts" },
-        el("button", { class: "primary", onclick: ev => decideAll("accept", p, shown, ev.currentTarget) }, `Accept all ${p}`),
+        el("button", { class: "primary", onclick: ev => decideAll("accept", p, shown, ev.currentTarget) }, `${st.mode === "reviewer" ? "Keep" : "Accept"} all ${p}`),
         el("button", { class: "danger", onclick: ev => decideAll("reject", p, shown, ev.currentTarget) }, `Reject all ${p}`))));
   } else if (st.mode === "author" && !open) {
     rows.push(el("div", { class: "hint-row" },
@@ -468,12 +508,12 @@ function reasonInput() {
 
 function decisionButtons(c, reason, advance = false) {
   const why = () => (reason && reason.value.trim()) || undefined;
-  const revMode = S.st.mode === "reviewer";
+  const revMode = S.st.mode === "reviewer", shown = S.st.rev;
   return [
     el("button", { class: "primary", title: revMode ? "Keep this edit and hide its redline" : "Accept this change",
-      onclick: () => decide(c.id, "accept", why(), advance) }, "Accept"),
+      onclick: () => decide(c.id, "accept", why(), advance, shown) }, revMode ? "Keep edit" : "Accept"),
     el("button", { class: "danger", title: "Reject this edit and restore the original text",
-      onclick: () => decide(c.id, "reject", why(), advance) }, "Reject")];
+      onclick: () => decide(c.id, "reject", why(), advance, shown), disabled: c.can_reject === false ? "" : null }, "Reject")];
 }
 
 function decisionActs(c) {
@@ -493,14 +533,16 @@ function drawOther() {
       canDecide() ? decisionActs(c) : null)),
     ...files.map(c => el("div", { class: "row", "data-q": c.state === "pending" ? c.id : null, tabindex: "-1" },
       el("div", { class: "what" }, `${c.id} · ${c.reviewer} — ${c.state}`,
+        c.conflict ? el("pre", { class: "file-warning" }, c.conflict) : null,
+        c.diff ? el("details", {}, el("summary", {}, "Inspect file changes"), el("pre", {}, c.diff)) :
         el("div", { class: "muted small" }, `To inspect: git diff ${st.round.base.slice(0, 8)} ${(st.round.returned || "").slice(0, 8)} -- ${c.file}`)),
-      c.state === "pending" && st.mode === "author" ? decisionActs(c) : null)),
+      c.state === "pending" && canDecide() ? decisionActs(c) : null)),
   ];
   box.hidden = !rows.length;
   box.replaceChildren(el("div", { class: "muted" }, "Changes outside the running text:"), ...rows);
 }
 
-function editable() { return S.st.mode === "reviewer" || S.st.mode === "author"; }
+function editable() { return canDecide(); }
 
 function decorate() {
   for (const img of $$("img", doc)) {
@@ -526,7 +568,8 @@ function decorate() {
       if (!x.dataset.c.split(" ").some(id => ids.has(id))) continue;
       x.tabIndex = 0;
       x.setAttribute("role", "button");
-      x.setAttribute("aria-label", canDecide() ? "Tracked change: press Enter to accept or reject"
+      x.setAttribute("aria-label", canDecide()
+        ? (S.st.mode === "reviewer" ? "Press Enter to keep or reject this edit" : "Press Enter to accept or reject this change")
         : "Contested change: press Enter to see why");
     }
   }
@@ -804,19 +847,22 @@ function draftCard(d) {
 
 function askCard(a) {
   const shown = S.st.rev;
+  const selection = a.anchor.selection;
   const c = el("div", { class: "card ask", tabindex: "-1" },
     el("div", { class: "tag" }, a.answer ? "Your agent answered" : "Question for your agent"),
     quoteLine(a),
+    selection && !selection.replaceable ? el("div", { class: "file-warning" },
+      `Selected “${short(selection.rendered)}”. This discussion uses a broader or formatted passage. Reselect one complete phrase to apply wording.`) : null,
     el("div", { class: "msg" }, el("span", { class: "by" }, "You"), " ", a.question),
     a.answer ? el("div", { class: "msg answer" }, el("span", { class: "by" }, a.answered_by || "Agent"), " ", a.answer)
       : el("div", { class: "muted small" }, "Not answered yet. In the chat, ask your agent to “check my asks”."),
     a.answer && a.wording != null ? el("div", { class: "wording", title: a.applied ? "Applied as an edit" : "Proposed wording" },
       a.applied ? `✓ Applied: ${a.wording || "(passage deleted)"}` : `→ ${a.wording || "(delete the passage)"}`) : null);
   c.append(el("div", { class: "acts" },
-    a.answer && a.wording != null && !a.applied && S.st.mode !== "signoff"
+    a.answer && a.wording != null && selection?.replaceable !== false && !a.applied && S.st.mode !== "signoff"
       ? el("button", { class: "primary", onclick: e => { e.stopPropagation(); applyAsk(a.id, shown); } }, "Apply wording") : null,
     a.answer ? el("button", { class: a.wording != null && !a.applied && S.st.mode !== "signoff" ? "" : "primary", onclick: e => { e.stopPropagation(); askComment(c, a); } }, "Comment from this") : null,
-    el("button", { onclick: e => { e.stopPropagation(); dismissAsk(a.id); } }, "Dismiss")));
+    el("button", { title: "Hide the card. Answered exchanges still travel with the round.", onclick: e => { e.stopPropagation(); dismissAsk(a.id); } }, "Dismiss")));
   return c;
 }
 
@@ -844,7 +890,7 @@ async function reattach(id) {
   const s = currentSelection();
   if (!s || !s.text) return notice("First select the passage this comment is about, then press Attach to selection.", 6000);
   try {
-    await api("/api/thread", { thread: id, reattach: true, file: s.file, lines: s.lines, text: s.text, before: s.before, key: s.key, rev: S.st.rev });
+    await api("/api/thread", { thread: id, reattach: true, file: s.file, lines: s.lines, text: s.text, rendered: s.rendered, before: s.before, key: s.key, rev: S.st.rev });
     getSelection().removeAllRanges();
   } catch (e) { fail(e); }
 }
@@ -1050,10 +1096,10 @@ async function decideAll(decision, count, shown, btn) {
   const revMode = S.st.mode === "reviewer";
   const prompt = revMode
     ? (decision === "accept"
-      ? `Accept all ${count} tracked edit${count === 1 ? "" : "s"}? This keeps every edit and clears their redline here (they stay on the branch for return, and can be undone anytime).`
+      ? `Keep all ${count} tracked edit${count === 1 ? "" : "s"}? This keeps every edit and clears their redline here (they stay on the branch for return, and can be undone anytime).`
       : `Reject all ${count} pending tracked edit${count === 1 ? "" : "s"} and restore the original text? You can undo immediately afterwards.`)
     : (decision === "accept"
-      ? `Accept all ${count} pending change${count === 1 ? "" : "s"}? You can undo any decision afterwards from Items (Show done).`
+      ? `Accept all ${count} pending change${count === 1 ? "" : "s"}? You can undo acceptances from Items (Show done).`
       : `Reject all ${count} pending change${count === 1 ? "" : "s"} and restore the original text? Any change whose surroundings were edited will be skipped safely.`);
   if (!confirm(prompt)) return;
   closePop();
@@ -1062,7 +1108,7 @@ async function decideAll(decision, count, shown, btn) {
   try {
     const r = await api("/api/decide", { all: true, decision, rev: shown },
       `${decision === "accept" ? "Accepting" : "Rejecting"} ${count} change${count === 1 ? "" : "s"}…`);
-    const verb = decision === "accept" ? "Accepted" : "Rejected";
+    const verb = decision === "accept" ? (revMode ? "Kept" : "Accepted") : "Rejected";
     const undoAction = revMode && r.done.length
       ? (decision === "accept" ? { label: "Undo", run: () => undo("all") }
         : r.undo_id ? { label: "Undo", run: () => undo(r.undo_id) } : null)
@@ -1096,10 +1142,10 @@ function changesBulkBar(list, mode) {
   return el("div", { class: "keepall authorbulk" },
     el("div", { class: "bulktitle" }, `${n} pending tracked ${revMode ? "edit" : "change"}${n === 1 ? "" : "s"}`),
     el("div", { class: "muted small" }, revMode
-      ? "Accepting keeps the edits and clears their redline here (they remain on the branch for return); rejecting restores the original text. Undo any decision from the toast or Items (Show done)."
-      : "Accepting keeps the reviewer's wording; rejecting restores your original text where safe. Any decision can be undone from Items (Show done)."),
+      ? "Keep hides the redline and sends the edits to the author for a decision. Reject restores the original text."
+      : "Accept keeps the reviewer’s wording. Reject restores your original text where safe. See Items for available undo actions."),
     el("div", { class: "bulkacts" },
-      el("button", { class: "primary", onclick: ev => decideAll("accept", n, shown, ev.currentTarget) }, `Accept all ${n}`),
+      el("button", { class: "primary", onclick: ev => decideAll("accept", n, shown, ev.currentTarget) }, `${revMode ? "Keep" : "Accept"} all ${n}`),
       el("button", { class: "danger", onclick: ev => decideAll("reject", n, shown, ev.currentTarget) }, `Reject all ${n}`)));
 }
 
@@ -1124,32 +1170,38 @@ function setActive(id, scroll = true) {
 
 // ------------------------------------------------------------------ changes
 
-async function decide(id, decision, because, advance = false) {
+async function decide(id, decision, because, advance, shown) {
+  if (!canDecide() || shown !== S.st.rev) return notice("The passage changed. Open it again to decide.", 6000);
   closePop();
   const revMode = S.st.mode === "reviewer";
-  if (advance) S.advanceNext = true;
+  if (advance) {
+    const order = items().filter(it => it.decidable && it.pos).map(it => it.change);
+    const i = order.findIndex(c => c.id === id);
+    S.advanceNext = [...order.slice(i + 1), ...order.slice(0, i)].map(c => c.key || c.id);
+  }
   try {
-    const r = await api("/api/decide", { change: id, decision, rev: S.st.rev, ...(because ? { because } : {}) });
+    const r = await api("/api/decide", { change: id, decision, rev: shown, ...(because ? { because } : {}) });
     const undoKey = r.undo_id || (r.live ? r.key : id);
     const msg = revMode
-      ? (decision === "accept" ? `${id} accepted (markup hidden; still kept for return).` : `${id} rejected (original text restored).`)
+      ? (decision === "accept" ? `${id} kept for the author to decide.` : `${id} rejected (original text restored).`)
       : `${id} ${decision === "accept" ? "accepted" : "rejected"}.`;
-    notice(msg, 8000, { label: "Undo", run: () => undo(undoKey) });
+    notice(msg, 8000, r.can_undo === false ? null : { label: "Undo", run: () => undo(undoKey) });
   } catch (e) { S.advanceNext = false; fail(e); }
 }
 
 async function undo(id) {
   try {
     await api("/api/undo", { change: id, rev: S.st.rev });
-    notice(id === "all" ? "Un-accepted all hidden edits." : "Decision undone — back to pending.", 5000);
+    notice(id === "all" ? "Showing all kept edits again." : "Decision undone — back to pending.", 5000);
   } catch (e) { fail(e); }
 }
 
 function openDecision(target) {
+  if (historical()) return;
   const ids = target.dataset.c.split(" ");
   const cs = ids.map(id => S.st.changes.find(c => c.id === id)).filter(c => c && c.state === "pending");
   if (!cs.length) return;
-  const deciding = canDecide(), revMode = S.st.mode === "reviewer";
+  const deciding = canDecide(), revMode = S.st.mode === "reviewer", shown = S.st.rev;
   pop.replaceChildren(...cs.map(c => {
     const reason = S.st.mode === "author" ? reasonInput() : null;
     const nextChk = el("input", { type: "checkbox" });
@@ -1170,9 +1222,9 @@ function openDecision(target) {
       deciding ? el("div", { class: "acts" },
         el("label", { class: "pop-next", title: "Jump to the next pending change after deciding" }, nextChk, "Move to next"),
         el("button", { class: "primary", title: revMode ? "Keep this edit and hide its redline" : "Accept this change",
-          onclick: () => decide(c.id, "accept", why(), nextChk.checked) }, "Accept"),
+          onclick: () => decide(c.id, "accept", why(), nextChk.checked, shown) }, revMode ? "Keep edit" : "Accept"),
         el("button", { class: "danger", title: "Reject this edit and restore the original text",
-          onclick: () => decide(c.id, "reject", why(), nextChk.checked) }, "Reject")) : null);
+          onclick: () => decide(c.id, "reject", why(), nextChk.checked, shown), disabled: c.can_reject === false ? "" : null }, "Reject")) : null);
   }));
   S.popReturn = target;
   place(pop, target.getBoundingClientRect());
@@ -1236,9 +1288,11 @@ function currentSelection() {
   pre.setStart(block, 0);
   pre.setEnd(range.startContainer, range.startOffset);
   const sameBlock = block.contains(range.endContainer);
+  const oldOrGenerated = node.closest(`${GENERATED}, ${HISTORICAL}`)
+    || $$(HISTORICAL, block).some(el => range.intersectsNode(el));
   return {
     file: block.dataset.file, lines: block.dataset.lines,
-    text: sameBlock ? sourceText(range) : "", before: sourceText(pre).slice(-60),
+    text: sameBlock && !oldOrGenerated ? sourceText(range) : "", rendered: range.toString(), before: sourceText(pre).slice(-60),
     rect: range.getBoundingClientRect(), key: S.key,
   };
 }
@@ -1260,7 +1314,7 @@ async function onSelection() {
   S.sel = s;
   place(tool, s.rect);
   S.selPosted = true;
-  api("/api/selection", { file: s.file, lines: s.lines, text: s.text, before: s.before, key: s.key }).catch(() => {});
+  api("/api/selection", { file: s.file, lines: s.lines, text: s.text, rendered: s.rendered, before: s.before, key: s.key }).catch(() => {});
 }
 
 tool.addEventListener("mousedown", e => e.preventDefault());
@@ -1271,16 +1325,16 @@ tool.addEventListener("click", e => {
   const s = S.sel;
   tool.hidden = true;
   const ta = el("textarea", { placeholder: act === "comment" ? "Your comment…" : "What should your agent look at here?" });
-  const same = S.popDraft && S.popDraft.act === act && S.popDraft.quote === s.text;
+  const same = S.popDraft && S.popDraft.act === act && S.popDraft.quote === s.rendered && S.popDraft.file === s.file && S.popDraft.lines === s.lines;
   const kept = same ? S.popDraft.text : "";
   const other = S.popDraft && !same ? S.popDraft : null;
   ta.value = kept;
-  const remember = () => { S.popDraft = ta.value.trim() ? { act, text: ta.value, quote: s.text } : null; saveWork(false, "pop|"); };
+  const remember = () => { S.popDraft = ta.value.trim() ? { act, text: ta.value, quote: s.rendered, file: s.file, lines: s.lines } : null; saveWork(false, "pop|"); };
   ta.addEventListener("input", remember);
   const send = async () => {
     if (!ta.value.trim()) return;
     try {
-      const where = { file: s.file, lines: s.lines, text: s.text, before: s.before, key: s.key };
+      const where = { file: s.file, lines: s.lines, text: s.text, rendered: s.rendered, before: s.before, key: s.key };
       if (act === "comment") await api("/api/comment", { ...where, body: ta.value, rev: S.st.rev });
       else { await api("/api/ask", { ...where, question: ta.value, rev: S.st.rev }); notice("Your question is in the margin. When you're ready, tell your agent: “check my asks”.", 7000); }
       S.popDraft = null;
@@ -1299,7 +1353,7 @@ tool.addEventListener("click", e => {
   ta.addEventListener("keydown", ev => { if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) send(); if (ev.key === "Escape") closePop(); });
   pop.replaceChildren(...[
     el("div", { class: "muted" }, act === "comment" ? "Comment on the selection" : "Ask your agent about the selection"),
-    ta, act === "ask" ? el("div", { class: "muted small" }, "Asks and their answers are kept in the review record when the round is handed on.") : null,
+    ta, act === "ask" ? el("div", { class: "muted small" }, "Answered questions travel with the review record, even if you dismiss them. Unanswered questions stay local.") : null,
     el("div", { class: "acts" }, el("button", { class: "primary", onclick: send }, act === "comment" ? "Comment" : "Queue question"),
       el("button", { onclick: () => { S.popDraft = null; saveWork(true, "pop|"); closePop(); } }, "Cancel")),
     kept ? el("div", { class: "muted small" }, "Your earlier text, kept from before.") : null,
@@ -1313,7 +1367,7 @@ tool.addEventListener("click", e => {
 // ------------------------------------------------------------------ editing
 
 async function startEdit(block) {
-  if (S.editing) return;
+  if (S.editing || !editable()) return;
   const token = Symbol("edit");
   S.editing = { block, token };
   let src;
@@ -1326,13 +1380,14 @@ async function startEdit(block) {
   const kind = /\.(tex|ltx)$/.test(block.dataset.file) ? "LaTeX" : "Markdown";
   const ta = el("textarea", { spellcheck: "true", "aria-label": `${kind} source` });
   const slot = `${src.file}:${src.first}`, earlier = S.edits[slot];
-  ta.value = earlier && earlier.file_rev === src.file_rev && earlier.last === src.last ? earlier.text : src.text;
+  ta.value = earlier && earlier.file_rev === src.file_rev && earlier.last === src.last
+    && JSON.stringify(earlier.context) === JSON.stringify(src.context) ? earlier.text : src.text;
   if (earlier && ta.value !== earlier.text) {
-    notice(`You had an unsaved edit here, but ${src.file} has changed since, so it is not put back.`, 0,
+    notice(`You had an unsaved edit here, but the file or review context has changed. Copy your earlier wording to recover it.`, 0,
       { label: "Copy my earlier text", run: () => navigator.clipboard?.writeText(earlier.text) });
   }
   ta.addEventListener("input", () => {
-    S.edits[slot] = { file: src.file, first: src.first, last: src.last, file_rev: src.file_rev, text: ta.value };
+    S.edits[slot] = { file: src.file, first: src.first, last: src.last, file_rev: src.file_rev, context: src.context, text: ta.value };
     saveWork(false, `edit|${slot}`);
   });
   const box = el("div", { class: "editor" },
@@ -1353,7 +1408,7 @@ async function startEdit(block) {
     btn.disabled = true;
     btn.textContent = "Saving…";
     try {
-      await api("/api/source", { file: src.file, first: src.first, last: src.last, text: ta.value, file_rev: src.file_rev, round: src.round });
+      await api("/api/source", { file: src.file, first: src.first, last: src.last, text: ta.value, file_rev: src.file_rev, round: src.round, context: src.context });
       delete S.edits[slot];
       saveWork(true, `edit|${slot}`);
       done();
@@ -1366,7 +1421,7 @@ async function startEdit(block) {
 // ------------------------------------------------------------------ navigation
 
 function queue() {
-  if (S.compare) {
+  if (historical()) {
     const marks = $$(".scrv-del, .scrv-ins, .scrv-old, .scrv-ins-block", doc);
     const paired = x => x.classList.contains("scrv-ins") && x.previousSibling
       && x.previousSibling.nodeType === 1 && x.previousSibling.classList.contains("scrv-del");
@@ -1391,7 +1446,12 @@ function queue() {
 function step(d) {
   const items = queue();
   if (!items.length) { notice("Nothing left to look at in this round.", 4000); return; }
-  S.cur = (S.cur + d + items.length) % items.length;
+  const current = items.findIndex(x => x.classList.contains("cur-item"));
+  const midpoint = innerHeight / 2;
+  const nearby = d > 0 ? items.findIndex(x => x.getBoundingClientRect().top > midpoint)
+    : items.findLastIndex(x => x.getBoundingClientRect().top < midpoint);
+  S.cur = current >= 0 && Math.abs(items[current].getBoundingClientRect().top - midpoint) < innerHeight / 3
+    ? (current + d + items.length) % items.length : nearby < 0 ? (d > 0 ? 0 : items.length - 1) : nearby;
   $$(".cur-item").forEach(x => x.classList.remove("cur-item"));
   const it = items[S.cur];
   it.classList.add("cur-item");
@@ -1447,16 +1507,16 @@ function items() {
       const node = $(`[data-c~="${c.id}"]`, doc) || (c.line && findBlock(c.file, c.line)) || $(`.row[data-q="${c.id}"]`);
       const decided = c.state === "accepted" || c.state === "rejected";
       out.push({ kind: "change", id: c.id, done: c.state !== "pending" && !(st.mode === "signoff" && decided), at: c.line ? `${c.file}:${c.line}` : c.file,
-        new: !!c.new, change: c, because: (decided && !c.live) || c.because ? decisionLine(c) : (c.live && c.state === "accepted" ? "accepted (redline hidden)" : c.live && c.state === "rejected" ? "rejected (original text restored)" : null),
+        new: !!c.new, change: c, because: (decided && !c.live) || c.because ? decisionLine(c) : (c.live && c.state === "accepted" ? "kept for return" : c.live && c.state === "rejected" ? "rejected (original text restored)" : null),
         decidable: canDecide() && c.state === "pending",
-        rejectable: canDecide() && c.state === "accepted",
-        undoable: canDecide() && decided,
+        rejectable: canDecide() && c.state === "accepted" && c.can_reject !== false,
+        undoable: canDecide() && decided && c.can_undo !== false,
         undoKey: c.undo_id || (c.live ? c.key : c.id),
         contest: st.mode === "signoff" && decided ? true : null, shown: st.rev,
         label: c.type === "file" ? `${c.file}: ${c.reviewer}` : c.type === "move" ? `moved: ${short(c.reviewer, 70)}`
           : `${short(c.base, 40) || "(nothing)"} → ${short(c.reviewer, 40) || "(removed)"}`,
         node, go: () => node && (node.scrollIntoView({ block: "center", behavior: "smooth" }), node.focus?.({ preventScroll: true })),
-        state: c.state === "pending" && c.contested && c.contested.length ? "contested" : c.state });
+        state: c.live && c.state === "accepted" ? "kept" : c.state === "pending" && c.contested && c.contested.length ? "contested" : c.state });
     }
   } else if (st.mode === "reviewer" || st.mode === "waiting") {
     const marks = $$(".scrv-del, .scrv-ins, .scrv-old, .scrv-ins-block", doc);
@@ -1487,15 +1547,26 @@ function drawQueue() {
   if (!Q.open || !S.st) return;
   const st = S.st, bulk = $("#qbulk");
   bulk.replaceChildren();
+  if (historical()) {
+    bulk.hidden = $("#qstatus").hidden = true;
+    $("#qfilters").replaceChildren();
+    const rows = (S.compare?.result.changes || []).map(c => el("li", { class: "qitem" },
+      el("button", { onclick: () => findBlock(c.file, c.line)?.scrollIntoView({ block: "center" }) },
+        el("span", { class: "qkind" }, c.file + " · " + c.line),
+        el("span", { class: "qlabel" }, el("del", {}, short(c.base)), " → ", el("ins", {}, short(c.new))))));
+    $("#qlist").replaceChildren(el("li", { class: "muted small" },
+      S.compare ? "Comparison only. Exit Compare to decide live edits." : "Original is read only. Switch to All markup to review edits."), ...rows);
+    return;
+  }
   const p = pending().length, acc = acceptedLive().length;
   const bulkBtns = [];
   if (canDecide() && p) {
     bulkBtns.push(
-      el("button", { class: "primary", onclick: ev => decideAll("accept", p, st.rev, ev.currentTarget) }, `Accept all ${p}`),
+      el("button", { class: "primary", onclick: ev => decideAll("accept", p, st.rev, ev.currentTarget) }, `${st.mode === "reviewer" ? "Keep" : "Accept"} all ${p}`),
       el("button", { class: "danger", onclick: ev => decideAll("reject", p, st.rev, ev.currentTarget) }, `Reject all ${p}`),
     );
   }
-  if (acc) bulkBtns.push(el("button", { onclick: () => undo("all") }, `Undo accepted (${acc})`));
+  if (acc) bulkBtns.push(el("button", { onclick: () => undo("all") }, `Show kept edits (${acc})`));
   if (st.mode === "reviewer" && st.drafts.length) bulkBtns.push(...draftBulkButtons(st.drafts, st.rev));
   if (bulkBtns.length) { bulk.append(...bulkBtns); bulk.hidden = false; }
   else bulk.hidden = true;
@@ -1521,18 +1592,19 @@ function drawQueue() {
         el("span", { class: "qlabel" }, it.new ? newTag() : null, it.label || it.quote),
         it.quote && it.label !== it.quote ? el("span", { class: "qquote" }, `“${it.quote}”`) : null,
         el("span", { class: "qmeta" }, `${it.state} · ${it.at}`)),
+      it.change?.conflict ? el("pre", { class: "file-warning" }, it.change.conflict) : null,
       it.because || (it.change && it.change.contested && it.change.contested.length) || it.decidable || it.undoable
         ? el("div", { class: "qextra" },
             it.because ? el("div", { class: "muted small" }, it.because) : null,
             ...contestLines(it.change || {}),
             it.decidable ? el("div", { class: "acts" },
-              el("button", { class: "primary small", onclick: () => decide(it.id, "accept") }, "Accept"),
-              el("button", { class: "danger small", onclick: () => decide(it.id, "reject") }, "Reject")) : null,
+              el("button", { class: "primary small", onclick: () => decide(it.id, "accept", null, false, it.shown) }, it.change.live ? "Keep edit" : "Accept"),
+              el("button", { class: "danger small", disabled: it.change.can_reject === false ? "" : null, onclick: () => decide(it.id, "reject", null, false, it.shown) }, "Reject")) : null,
             it.undoable ? el("div", { class: "acts" },
               el("button", { class: "small", title: "Revert this decision back to pending",
-                onclick: () => undo(it.undoKey) }, it.change && it.change.state === "accepted" ? "Un-accept" : "Undo reject"),
+                onclick: () => undo(it.undoKey) }, it.change && it.change.state === "accepted" ? (it.change.live ? "Show edit" : "Undo accept") : "Undo reject"),
               it.rejectable ? el("button", { class: "danger small", title: "Reject this edit and restore original text",
-                onclick: () => decide(it.id, "reject") }, "Reject") : null) : null)
+                onclick: () => decide(it.id, "reject", null, false, it.shown) }, "Reject") : null) : null)
         : null,
       it.contest ? contestRow(it) : null));
   }
@@ -1572,13 +1644,15 @@ function toggleQueue(open = !Q.open) {
 
 async function queueStatus() {
   const box = $("#qstatus");
-  if (!S.st || !S.st.round || S.st.mode === "closed" || S.st.mode === "read" || S.st.mode === "waiting") { box.hidden = true; return; }
+  if (historical() || !S.st || !S.st.round || S.st.mode === "closed" || S.st.mode === "read" || S.st.mode === "waiting") { box.hidden = true; return; }
   try {
-    const p = await api("/api/preflight", undefined, "Checking the round…");
-    const what = p.transition === "return" ? "return" : "close";
+    const key = S.key;
+    const p = await api("/api/preflight?push=0", undefined, "Checking the round…");
+    if (historical() || key !== S.key) return;
+    const what = p.transition;
     box.hidden = false;
     box.replaceChildren(p.ready
-      ? el("span", {}, `✓ Ready to ${what}.`)
+      ? el("span", {}, `✓ Ready to ${what} locally.`)
       : el("span", {}, `Not ready to ${what}: `, ...(p.blockers || []).map((b, i) => el("span", {}, (i ? "; " : "") + (b.text || b)))),
       ...(p.notes || []).map(n => el("div", {}, n.text || n)));
   } catch { box.hidden = true; }
@@ -1611,6 +1685,34 @@ $("#f-notes").onchange = e => {
   syncBodyClasses();
   if (S.st) requestAnimationFrame(() => layoutMargin());
 };
+
+function updateCoverage(view) {
+  const sources = view.coverage?.sources || [], issues = view.coverage?.issues || [];
+  const extras = (view.warnings || []).filter(w => !issues.some(i => w.includes(i.message)));
+  const count = issues.length + extras.length;
+  const toggle = $("#outlinebtn");
+  toggle.textContent = count ? `§ · ${count}` : "§";
+  toggle.title = count ? `${count} source warnings · inspect coverage and sections` : "Source coverage and sections (o)";
+  toggle.classList.toggle("attention", !!count);
+  const jumpTo = (file, line, excerpt) => {
+    const block = findBlock(file, line) || $(`.scrv-b[data-file="${CSS.escape(file)}"]`, doc);
+    if (block) {
+      toggleOutline(false);
+      block.scrollIntoView({ block: "center" });
+      block.classList.add("flash");
+      setTimeout(() => block.classList.remove("flash"), 1800);
+    }
+    if (excerpt || !block) notice(`${file}:${line} · ${excerpt || "No rendered passage is available for this source."}`, 12000);
+  };
+  $("#coverage").replaceChildren(
+    el("details", { open: count ? "" : null },
+      el("summary", {}, `Source coverage · ${sources.length} files · ${count} warning${count === 1 ? "" : "s"}`),
+      ...issues.map(i => el("button", { class: "attention", onclick: () => jumpTo(i.file, i.line, i.excerpt) },
+        `${i.file}:${i.line} · ${i.message}`)),
+      ...extras.map(w => el("p", { class: "muted small" }, w)),
+      ...sources.map(f => el("button", { onclick: () => jumpTo(f.file, 1) },
+        `${f.file} · ${f.blocks} block${f.blocks === 1 ? "" : "s"}${f.detached ? " · detached" : ""}`))));
+}
 
 function buildOutline() {
   const list = $("#outlinelist");
@@ -1670,6 +1772,7 @@ for (const btn of $$("[data-close]")) {
 $("#roundbtn").onclick = () => openRoundBox();
 
 async function openRoundBox() {
+  if (historical() || S.editing) return notice("Finish editing or return to live markup to manage rounds.", 6000);
   const body = $("#roundbody");
   body.replaceChildren(el("p", { class: "loading" }, "Loading rounds…"));
   if (!roundbox.open) roundbox.showModal();
@@ -1684,10 +1787,21 @@ function renderRoundBox(info) {
   const cur = info.current;
   const mode = info.mode;
   const sections = [];
+  if (info.has_remote && info.branch_status) {
+    const status = info.branch_status;
+    sections.push(el("div", { class: ["behind", "diverged"].includes(status.state) ? "dlg-warn" : "muted small" },
+      `${status.branch} · ${status.state} relative to the last fetch. Fetch to check origin.`));
+  }
 
   // 1. Current round & direct actions
   const curActs = [];
-  if (mode === "reviewer") {
+  if (info.retry_close) {
+    curActs.push(el("button", { class: "primary", onclick: () => openPreflight("close", info, info.retry_close) },
+      `Finish closing ${info.retry_close}…`));
+  } else if (info.retry) {
+    curActs.push(el("button", { class: "primary", onclick: () => openPreflight(info.retry, info) },
+      `Retry interrupted ${info.retry}…`));
+  } else if (mode === "reviewer") {
     curActs.push(
       el("button", { class: "primary", onclick: () => openPreflight("return", info) }, "Return review…"),
       el("button", { class: "danger", onclick: () => openPreflight("abandon", info) }, "Abandon round…"),
@@ -1815,7 +1929,11 @@ async function runRoundAction(endpoint, payload, btn, busyLabel, successMsg, kee
     const msg = typeof successMsg === "function" ? successMsg(res) : successMsg;
     if (msg) notice(msg, 8000);
   } catch (e) {
-    fail(e);
+    if (preflightbox.open) {
+      $("#pf-body").prepend(el("div", { class: "dlg-warn" }, e.message, " ",
+        el("button", { onclick: () => preflightbox.refresh?.() }, "Refresh preview")));
+      if (e.stale) await load(true);
+    } else fail(e);
   } finally {
     if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = oldText; }
   }
@@ -1829,11 +1947,12 @@ const PF_META = {
   abandon: { title: "Abandon review round", endpoint: "/api/round/abandon", verb: "Abandon round", busy: "Abandoning round…", cls: "danger", push: false },
 };
 
-async function openPreflight(step, cachedInfo = null) {
-  if (!S.st || !S.st.round) return;
+async function openPreflight(step, cachedInfo = null, retryRound = null) {
+  if (!S.st || (!S.st.round && !retryRound) || historical()) return;
+  if (S.editing) return notice("Finish your source edit before handover.", 5000);
   const isSendBack = step === "return" && S.st.mode === "signoff";
   const meta = PF_META[isSendBack ? "sendback" : step];
-  $("#pf-title").textContent = `${meta.title} — ${S.st.round.id}`;
+  $("#pf-title").textContent = `${meta.title} · ${S.st.project.name} · ${retryRound || S.st.round.id}`;
   const body = $("#pf-body");
   body.replaceChildren(el("p", { class: "loading" }, "Checking round…"));
   if (!preflightbox.open) preflightbox.showModal();
@@ -1844,20 +1963,37 @@ async function openPreflight(step, cachedInfo = null) {
     statement: S.st.mode === "reviewer" && step === "return" ? (S.st.round.statement || "") : null,
   };
 
+  let generation = 0;
+  preflightbox.refresh = refresh;
   async function refresh() {
+    const active = ++generation;
+    const prev = $("#pf-body .dlg-acts button:last-child");
+    if (prev) prev.disabled = true;
     const qs = new URLSearchParams({ step: state.step, push: state.push ? "1" : "0", force: state.force ? "1" : "0" });
+    if (retryRound) qs.set("round", retryRound);
     if (state.statement !== null) qs.set("statement", state.statement);
     let pf;
     try { pf = await api(`/api/preflight?${qs.toString()}`, undefined, "Checking round…"); }
     catch (e) { body.replaceChildren(el("div", { class: "dlg-warn" }, e.message)); return; }
+    if (active !== generation || preflightbox.refresh !== refresh) return;
     const pub = pf.publication || {};
     const hasRemote = pub.has_remote !== undefined ? !!pub.has_remote : (!!pub.remote || (cachedInfo ? !!cachedInfo.has_remote : false));
     const hasForceable = (pf.checks || []).some(c => c.forceable && (!c.ok || state.force));
 
-    const nodes = [];
+    if (pf.transition !== step) { body.replaceChildren(el("p", { class: "dlg-warn" }, "This action is no longer available. Reopen the round.")); return; }
+    const nodes = [el("section", { class: "dlg-sec" },
+      el("h3", {}, `${pf.project} · ${S.st.branch} → ${pf.destination || pf.target_branch}`),
+      el("div", { class: "muted small" }, `${pf.paths.length} changed paths · ${hasRemote && state.push ? "publish to origin" : "local only"}`),
+      ...pf.paths.map(path => el("div", { class: pf.outside.includes(path) ? "file-warning" : "" },
+        path, pf.outside.includes(path) ? " · outside manuscript" : "")),
+      ...(pf.target_paths || []).map(path => el("div", {}, "Incoming from author · " + path)))];
+    if (pf.asks?.length) nodes.push(el("details", { class: "dlg-sec" },
+      el("summary", {}, `${pf.asks.length} answered questions will be shared, including dismissed cards`),
+      ...pf.asks.map(a => el("div", {}, el("b", {}, a.question),
+        el("p", {}, (a.answered_by || "Unnamed agent") + " · " + a.answer)))));
     if (state.statement !== null) {
       const stIn = el("input", { type: "text", class: "dlg-input", value: state.statement, placeholder: "Review & AI disclosure statement" });
-      stIn.addEventListener("input", () => { state.statement = stIn.value; });
+      stIn.addEventListener("input", () => { state.statement = stIn.value; confirmBtn.disabled = true; });
       stIn.addEventListener("change", () => refresh());
       nodes.push(el("div", { class: "dlg-sec" },
         el("h3", {}, "Review statement (fixed on return)"),
@@ -1902,10 +2038,12 @@ async function openPreflight(step, cachedInfo = null) {
     }
 
     const confirmBtn = el("button", { class: meta.cls, onclick: ev => {
-      const payload = { rev: S.st.rev };
-      if (meta.push) payload.push = hasRemote && state.push;
+      const payload = { rev: pf.rev, confirmation: pf.confirmation };
+      if (retryRound) payload.round = retryRound;
+      if (meta.push) payload.push = state.push;
       if (step === "close" || step === "abandon") payload.force = state.force;
       if (state.statement !== null) payload.statement = state.statement;
+      preflightbox.dataset.busy = "1";
       runRoundAction(meta.endpoint, payload, ev.currentTarget, meta.busy, res => {
         if (step === "return" && !isSendBack) return `Returned round ${res.round} (${res.changes} change${res.changes === 1 ? "" : "s"}, ${res.threads} comment${res.threads === 1 ? "" : "s"}).` + (res.pr ? " Pull request updated." : res.pr_error ? ` ${res.pr_error}` : "");
         if (step === "return" && isSendBack) return `Sent round ${res.round} back to the authors.`;
@@ -1913,9 +2051,9 @@ async function openPreflight(step, cachedInfo = null) {
         if (step === "close") return `Closed round ${res.round} and merged into ${res.merged_into}.`;
         if (step === "abandon") return `Abandoned round ${res.round} (recoverable at tag ${res.tag}).`;
         return "Done.";
-      });
+      }).finally(() => delete preflightbox.dataset.busy);
     } }, meta.verb);
-    confirmBtn.disabled = !pf.ready;
+    confirmBtn.disabled = !pf.ready || !pf.confirmation;
 
     nodes.push(el("div", { class: "dlg-acts end" },
       el("button", { onclick: () => preflightbox.close() }, "Cancel"),
@@ -1927,21 +2065,19 @@ async function openPreflight(step, cachedInfo = null) {
 
 // ------------------------------------------------------------------ compare & offline import
 
-const CMP = { tab: "offline", files: [], baseRef: "", targetRef: "__WORKTREE__", intoCurrent: false, authorBranch: "", reviewer: "", statement: "" };
+const CMP = { tab: "offline", files: [], sourceRef: "", baseRef: "", targetRef: "__WORKTREE__", intoCurrent: false, authorBranch: "", reviewer: "", statement: "" };
 
 $("#comparebtn").onclick = () => openCompareBox();
 
-function guessTarget(name, sources, proseFiles) {
-  const norm = (name || "").replace(/\\/g, "/").replace(/^\.\//, "");
-  if (sources.includes(norm)) return norm;
-  const base = norm.split("/").pop();
-  const hits = sources.filter(f => f.split("/").pop() === base);
-  if (hits.length === 1) return hits[0];
-  if (proseFiles.length === 1) return proseFiles[0];
-  return sources[0] || "";
+function uploadTargets(name, sources) {
+  const ext = file => file.includes(".") ? file.split(".").pop().toLowerCase() : "";
+  const formats = [["md", "markdown", "qmd", "txt", ""], ["ltx", "tex"], ["yml", "yaml"], ["bib", "bibtex", "biblatex"]];
+  const valid = formats.find(g => g.includes(ext(name))) || [ext(name)];
+  return sources.filter(f => valid.includes(ext(f)));
 }
 
 async function openCompareBox(tab = null) {
+  if (S.editing) return notice("Finish or cancel your edit before comparing.", 6000);
   if (tab) CMP.tab = tab;
   const body = $("#comparebody");
   body.replaceChildren(el("p", { class: "loading" }, "Loading versions…"));
@@ -1998,11 +2134,13 @@ function renderCompareBox() {
     const addFiles = async fileList => {
       for (const f of Array.from(fileList || [])) {
         if (f.size > 10 * 1024 * 1024) { notice(`${f.name} is larger than 10 MB.`, 6000); continue; }
-        const text = await f.text();
-        const target = guessTarget(f.name, refs.sources, refs.files);
-        const existing = CMP.files.find(x => x.name === f.name);
-        if (existing) { existing.text = text; existing.target = target; }
-        else CMP.files.push({ name: f.name, target, text });
+        const targets = uploadTargets(f.name, refs.sources);
+        const named = targets.filter(path => path.split("/").pop() === f.name);
+        const target = named.length === 1 ? named[0] : targets.length === 1 ? targets[0] : "";
+        try {
+          const text = new TextDecoder("utf-8", { fatal: true }).decode(await f.arrayBuffer());
+          CMP.files.push({ name: f.name, target, text });
+        } catch { CMP.error = `Cannot read ${f.name}. Choose a UTF-8 file.`; }
       }
       renderCompareBox();
     };
@@ -2019,9 +2157,10 @@ function renderCompareBox() {
 
     const fileRows = CMP.files.map((item, idx) => {
       const sel = el("select", { "aria-label": `Target file for ${item.name}` },
-        ...refs.sources.map(s => el("option", { value: s }, s)));
+        el("option", { value: "" }, "Choose destination…"),
+        ...uploadTargets(item.name, refs.sources).map(s => el("option", { value: s }, s)));
       sel.value = item.target;
-      sel.onchange = () => { item.target = sel.value; };
+      sel.onchange = () => { item.target = sel.value; renderCompareBox(); };
       return el("div", { class: "file-row" },
         el("span", { class: "f-name", title: item.name }, item.name),
         el("span", { class: "muted small" }, "→"),
@@ -2046,56 +2185,60 @@ function renderCompareBox() {
     const stmtIn = el("input", { type: "text", class: "dlg-input", placeholder: "Review statement (optional)", value: CMP.statement });
     stmtIn.oninput = () => { CMP.statement = stmtIn.value; };
 
-    const buildFileMap = () => {
-      const map = {};
-      for (const item of CMP.files) map[item.target] = item.text;
-      return map;
-    };
-    const previewBtn = el("button", { onclick: async ev => {
-      const btn = ev.currentTarget, old = btn.textContent;
+    const source = el("select", { "aria-label": "Collaborator’s starting version" },
+      el("option", { value: "" }, "Unknown · compare directly"), ...refOptions(refs, false));
+    source.value = CMP.sourceRef;
+    source.onchange = () => { CMP.sourceRef = source.value; };
+    const targets = CMP.files.map(x => x.target);
+    const problem = targets.includes("") ? "Choose a compatible destination for every file."
+      : new Set(targets).size !== targets.length ? "Two files have the same destination. Change one or remove it." : "";
+    const feedback = el("div", { class: "dlg-warn", role: "alert" }, problem || CMP.error);
+    feedback.hidden = !problem && !CMP.error;
+    CMP.error = "";
+    const previewBtn = el("button", { class: "primary", onclick: async ev => {
+      const btn = ev.currentTarget;
       btn.disabled = true; btn.textContent = "Comparing…";
+      const payload = {
+        files: CMP.files.map(f => ({ ...f })), into_current: CMP.intoCurrent,
+        author_branch: CMP.intoCurrent ? null : CMP.authorBranch, source_ref: CMP.sourceRef || null,
+        reviewer: CMP.reviewer.trim() || undefined, statement: CMP.statement.trim() || undefined,
+      };
       try {
-        const files = buildFileMap();
-        const base = CMP.intoCurrent ? "__WORKTREE__" : CMP.authorBranch;
-        const res = await api("/api/compare", { kind: "offline", files, base }, "Building redline preview…");
+        const res = await api("/api/compare", { kind: "import", ...payload }, "Building redline preview…");
+        if (!btn.isConnected || !comparebox.open) return;
         S.compare = {
           kind: "offline", result: res,
-          offlinePayload: {
-            files, into_current: CMP.intoCurrent, author_branch: CMP.authorBranch,
-            reviewer: CMP.reviewer.trim() || undefined, statement: CMP.statement.trim() || undefined,
-          },
+          offlinePayload: Object.keys(res.conflicts).length ? null : { ...payload, rev: res.rev, confirmation: res.confirmation },
         };
         comparebox.close();
         draw();
-      } catch (e) { fail(e); } finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = old; } }
+      } catch (e) { feedback.hidden = false; feedback.textContent = e.message; }
+      finally { btn.disabled = false; btn.textContent = "Preview redline"; }
     } }, "Preview redline");
-    previewBtn.disabled = !CMP.files.length;
-
-    const importBtn = el("button", { class: "primary", onclick: ev => doOfflineImport({
-      files: buildFileMap(), into_current: CMP.intoCurrent, author_branch: CMP.authorBranch,
-      reviewer: CMP.reviewer.trim() || undefined, statement: CMP.statement.trim() || undefined,
-    }, ev.currentTarget) }, CMP.intoCurrent ? "Import into current round" : "Import as tracked changes");
-    importBtn.disabled = !CMP.files.length;
+    previewBtn.disabled = !CMP.files.length || !!problem;
 
     body.replaceChildren(...[
       tabs,
       dz,
       CMP.files.length ? el("section", { class: "dlg-sec" }, el("h3", {}, `Staged files (${CMP.files.length})`), ...fileRows) : null,
+      feedback,
+      el("section", { class: "dlg-sec" },
+        el("h3", {}, "Collaborator’s starting version"), source,
+        el("p", { class: "muted small" }, "Choose the version you sent them to preserve your later edits and check for overlapping changes.")),
       el("section", { class: "dlg-sec" },
         el("h3", {}, "Where to import"),
         canIntoCurrent ? el("div", { class: "radio-row" },
           el("label", {}, rNew, "Start a new review round"),
           el("label", {}, rCur, `Import into current open round (${S.st.round.id})`)) : null,
         CMP.intoCurrent
-          ? el("div", { class: "muted small" }, "Writes the uploaded file(s) onto this open review branch; every edit immediately becomes a live tracked change.")
+          ? el("div", { class: "muted small" }, "Replaces the selected files in this open round. A copy of each replaced file stays in .scrivmark.")
           : el("div", { class: "dlg-form" },
               el("label", {}, "Base branch"), brSel,
               el("label", {}, "Edited by"), revIn,
               el("label", {}, "Statement"), stmtIn)),
       el("div", { class: "dlg-acts end" },
         el("button", { onclick: () => comparebox.close() }, "Cancel"),
-        previewBtn,
-        importBtn),
+        previewBtn),
     ].filter(Boolean));
     return;
   }
@@ -2141,16 +2284,14 @@ async function doOfflineImport(payload, btn) {
   const old = btn ? btn.textContent : "";
   if (btn) { btn.disabled = true; btn.textContent = "Importing…"; }
   try {
-    const body = { ...payload };
-    if (body.into_current) body.rev = S.st.rev;
-    const res = await api("/api/compare/import", body, "Importing offline edits…");
+    const res = await api("/api/compare/import", payload, "Importing offline edits…");
     S.compare = null;
     CMP.files = [];
     if (comparebox.open) comparebox.close();
     $("#comparebar").hidden = true;
     await load(true);
     const where = res.into_current ? `current round ${res.round}` : `new review round ${res.round}`;
-    notice(`Imported ${res.files.join(", ")} into ${where}: ${res.changes} live tracked edit${res.changes === 1 ? "" : "s"} ready to review.`, 10000);
+    notice(`Imported ${res.files.join(", ")} into ${where}: ${res.changes} live tracked edit${res.changes === 1 ? "" : "s"} ready to review.` + (res.backup ? ` Prior files saved in ${res.backup}.` : ""), 12000);
   } catch (e) {
     fail(e);
   } finally {
@@ -2162,8 +2303,25 @@ function drawCompare() {
   if (!S.compare) return;
   syncBodyClasses();
   const res = S.compare.result;
-  if (S.markup === "original") { S.markup = "all"; document.body.dataset.markup = "all"; $("#markup").value = "all"; }
+  updateCoverage(res);
+  if (S.markup !== "all") { S.markup = "all"; document.body.dataset.markup = "all"; $("#markup").value = "all"; }
   doc.innerHTML = res.html;
+  if (res.mapping) {
+    const plan = el("section", { class: "import-plan" },
+      el("b", {}, `${S.st.project.name} · ${res.into_current ? "current round" : "new round"} from ${res.base_label}`),
+      ...res.mapping.map(m => el("div", {}, m.name + " → " + m.target)));
+    if (res.source_sha) {
+      plan.append(el("div", { class: "muted small" }, "Starting version · " + res.source_sha.slice(0, 8)));
+      for (const [label, changes] of [["Collaborator edits", res.offline_changes], ["Subsequent edits", res.author_changes]]) {
+        plan.append(el("details", {}, el("summary", {}, `${label} (${changes.length})`),
+          ...changes.map(c => el("p", {}, `${c.file}:${c.line} `, el("del", {}, c.base), " → ", el("ins", {}, c.new)))));
+      }
+    }
+    for (const [rel, conflict] of Object.entries(res.conflicts))
+      plan.append(el("div", { class: "dlg-warn" }, `Overlapping edits in ${rel}. Import is blocked until you resolve them.`,
+        el("pre", {}, conflict)));
+    doc.prepend(plan);
+  }
   margin.replaceChildren();
   closePop();
   tool.hidden = true;
@@ -2188,6 +2346,7 @@ function drawCompare() {
       el("span", {}, `${res.base_label} → ${targetLabel}`),
       el("span", { class: "muted" }, `· ${summary}`)),
     el("div", { class: "cmp-acts" },
+      S.compare.stale ? el("span", { class: "file-warning" }, "Round changed. Preview again.") :
       S.compare.kind === "offline" && S.compare.offlinePayload
         ? el("button", { class: "primary", onclick: ev => doOfflineImport(S.compare.offlinePayload, ev.currentTarget) },
             S.compare.offlinePayload.into_current ? "Import into current round" : "Import as tracked changes")
@@ -2222,14 +2381,27 @@ function shortPath(p, home) {
   return home && p && p.startsWith(home) ? "~" + p.slice(home.length) : (p || "");
 }
 
-async function selectProject(path) {
+function followJump() {
+  const round = jump.get("round"), target = jump.get("item");
+  jump.delete("round");
+  if (!S.st.round || S.st.round.id !== round || !target) { openRoundBox(); return; }
+  const entry = items().find(it => (it.change?.key || it.id) === target);
+  if (!entry) { toggleQueue(true); return; }
+  entry.go();
+  if (entry.decidable && entry.node?.dataset.c) openDecision(entry.node);
+  else if (!entry.node || entry.done) { Q.done = true; $("#qdone").checked = true; toggleQueue(true); }
+}
+
+async function selectProject(path, task = null) {
   try {
-    await api("/api/projects/select", { path }, path ? "Opening manuscript…" : "Returning to Manuscripts…");
-    if (hubbox.open) hubbox.close();
-    if (browsebox.open) browsebox.close();
-    S.compare = null;
-    $("#comparebar").hidden = true;
-    await load(true);
+    const res = await api("/api/projects/select", { path }, path ? "Opening manuscript…" : "Returning to Manuscripts…");
+    const url = new URL(res.url, location.origin);
+    if (task) {
+      url.searchParams.set("round", task.id);
+      if (task.checked_out && task.targets[0]) url.searchParams.set("item", task.targets[0]);
+    }
+    saveWork(true);
+    location.assign(url);
   } catch (e) { fail(e); }
 }
 
@@ -2237,14 +2409,35 @@ async function openTutorialProject(btn) {
   const old = btn ? btn.textContent : "";
   if (btn) { btn.disabled = true; btn.textContent = "Opening…"; }
   try {
-    await api("/api/projects/tutorial", {}, "Preparing practice tutorial…");
-    if (hubbox.open) hubbox.close();
-    S.compare = null;
-    $("#comparebar").hidden = true;
-    await load(true);
+    const res = await api("/api/projects/tutorial", {}, "Preparing practice tutorial…");
+    saveWork(true);
+    location.assign(res.url);
   } catch (e) { fail(e); } finally {
     if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = old; }
   }
+}
+
+function inboxRow(project, task) {
+  const counts = [];
+  const add = (n, label, plural = label + "s") => { if (n) counts.push(`${n} ${n === 1 ? label : plural}`); };
+  add(task.pending, task.status === "open" ? "live edit" : "pending decision");
+  add(task.threads, "open thread");
+  add(task.drafts, "draft");
+  const needed = counts.join(" · ");
+  counts.length = 0;
+  add(task.replies, "reply", "replies");
+  add(task.comments, "comment");
+  add(task.decisions, "decision");
+  add(task.contested, "contested change");
+  add(task.resolved, "resolution");
+  return el("article", { class: "inbox-row" },
+    el("div", {}, el("strong", {}, project.title || project.name),
+      project.title !== project.name ? el("span", { class: "muted small" }, " · " + project.name) : null,
+      el("div", { class: "small" }, `${task.holder} · ${task.role} turn · ${task.id}`),
+      el("div", { class: "muted small" }, task.freshness)),
+    el("div", {}, el("div", {}, needed || (task.checked_out ? "No pending items" : "Open to inspect this round")),
+      counts.length ? el("div", { class: "muted small" }, "Last exchange · " + counts.join(" · ")) : null),
+    el("button", { class: task.mine ? "primary" : "", onclick: () => selectProject(project.path, task) }, task.action));
 }
 
 function projectCard(p, home, curPath, inModal = false) {
@@ -2264,6 +2457,7 @@ function projectCard(p, home, curPath, inModal = false) {
       el("div", { class: "hub-card-title" }, p.title || p.name),
       badge),
     el("div", { class: "hub-card-path", title: p.path }, shortPath(p.path, home)),
+    p.problem ? el("div", { class: "file-warning" }, p.problem) : null,
     metaParts.length ? el("div", { class: "hub-card-meta" }, metaParts.join(" · ")) : null,
     el("div", { class: "hub-card-acts" },
       isCur ? el("span", { class: "muted small" }, "Currently open")
@@ -2321,7 +2515,14 @@ async function renderHubHome() {
       || p.path.toLowerCase().includes(q) || (p.branch || "").toLowerCase().includes(q);
     const configured = (data.configured || []).filter(match);
     const candidates = (data.candidates || []).filter(match);
+    const inbox = configured.flatMap(p => p.inbox.map(task => ({ p, task })));
+    const group = (mine, label) => {
+      const rows = inbox.filter(r => r.task.mine === mine);
+      return rows.length ? el("section", { class: "dlg-sec inbox" },
+        el("h3", {}, `${label} (${rows.length})`), ...rows.map(r => inboxRow(r.p, r.task))) : null;
+    };
     listsSlot.replaceChildren(...[
+      group(true, "Your turn"), group(false, "Other active rounds"),
       el("section", { class: "dlg-sec" },
         el("h3", {}, `Active & recent manuscripts (${configured.length})`),
         configured.length
@@ -2374,14 +2575,44 @@ async function renderHubSetup(project) {
         el("div", { class: "dlg-acts" }, el("button", { onclick: () => selectProject(null) }, "Back to Manuscripts"))));
     return;
   }
+  if ("manifest" in info) {
+    const text = el("textarea", { class: "manifest", rows: 16, spellcheck: "false", "aria-label": "Original scrivmark.toml" });
+    text.value = info.manifest;
+    const error = el("p", { class: "dlg-warn", role: "alert" }, info.error);
+    host.replaceChildren(el("h1", {}, `Repair ${project.name} · scrivmark.toml`), error,
+      el("p", {}, "Correct the manifest below. Scrivmark validates the changes and saves a local backup of the original."), text,
+      el("div", { class: "dlg-acts" }, el("button", { class: "primary", onclick: async () => {
+        try {
+          const r = await api("/api/projects/init", { manifest: text.value, manifest_rev: info.manifest_rev });
+          await load(true);
+          notice(`Configuration repaired. Original saved in ${r.backup}.`, 10000);
+        } catch (e) { error.textContent = e.message; }
+      } }, "Validate, back up and open"), el("button", { onclick: () => selectProject(null) }, "Cancel")));
+    return;
+  }
   const picked = new Set(info.files || []);
   const allFiles = [...new Set([...(info.files || []), ...(info.candidates || [])])];
-  const boxes = allFiles.map(rel => {
+  const checks = (rel, selected) => {
     const cb = el("input", { type: "checkbox" });
-    cb.checked = picked.has(rel);
-    cb.onchange = () => { cb.checked ? picked.add(rel) : picked.delete(rel); };
+    cb.checked = selected.has(rel);
+    cb.onchange = () => { cb.checked ? selected.add(rel) : selected.delete(rel); };
     return el("label", {}, cb, rel);
-  });
+  };
+  const bibs = new Set(info.bibliography || []);
+  const bibChoices = [...new Set([...bibs, ...(info.bib_candidates || [])])];
+  const order = el("div", { class: "setup-files" });
+  function arrange() {
+    order.replaceChildren(...allFiles.map((rel, i) => {
+      const move = (delta, label) => el("button", { "aria-label": `Move ${rel} ${label}`,
+        disabled: allFiles[i + delta] ? null : "", onclick: () => {
+          [allFiles[i], allFiles[i + delta]] = [allFiles[i + delta], rel];
+          arrange();
+          order.children[i + delta].querySelector("input").focus();
+        } }, delta < 0 ? "↑" : "↓");
+      return el("div", { class: "source-row" }, checks(rel, picked), move(-1, "up"), move(1, "down"));
+    }));
+  }
+  arrange();
   host.replaceChildren(
     el("div", { class: "hub-hero" },
       el("h1", {}, `Set up scrivmark in ${project.name}`),
@@ -2391,8 +2622,11 @@ async function renderHubSetup(project) {
       el("div", { class: "muted small" },
         `Path: ${project.path}` + (info.source ? ` · detected from ${info.source}` : "")
         + (info.bibliography && info.bibliography.length ? ` · bibliography: ${info.bibliography.join(", ")}` : "")),
-      boxes.length ? el("div", { class: "setup-files" }, ...boxes)
+      allFiles.length ? order
         : el("div", { class: "dlg-warn" }, "No Markdown, Quarto or LaTeX files were detected in this repository."),
+      el("h3", {}, "Bibliography"),
+      bibChoices.length ? el("div", { class: "setup-files" }, ...bibChoices.map(rel => checks(rel, bibs)))
+        : el("p", { class: "muted small" }, "No bibliography detected."),
       el("div", { class: "dlg-acts" },
         el("button", { class: "primary", onclick: async ev => {
           const chosen = allFiles.filter(f => picked.has(f));
@@ -2400,7 +2634,7 @@ async function renderHubSetup(project) {
           const btn = ev.currentTarget, old = btn.textContent;
           btn.disabled = true; btn.textContent = "Setting up…";
           try {
-            await api("/api/projects/init", { path: project.path, files: chosen }, "Writing scrivmark.toml…");
+            await api("/api/projects/init", { files: chosen, bibliography: [...bibs], manifest_rev: info.manifest_rev }, "Writing scrivmark.toml…");
             await load(true);
             notice(`Set up scrivmark.toml in ${project.name}.`, 6000);
           } catch (e) { fail(e); } finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = old; } }
@@ -2463,7 +2697,17 @@ async function openBrowseBox(dir = null) {
 
 // ------------------------------------------------------------------ reading tab
 
-const link = new BroadcastChannel("scrivmark-follow");
+function moreTools(open) {
+  $("#bar").classList.toggle("more-open", open);
+  $("#morebtn").setAttribute("aria-expanded", String(open));
+}
+$("#morebtn").onclick = () => moreTools(!$("#bar").classList.contains("more-open"));
+document.addEventListener("click", e => {
+  if (!e.target.closest("#morebtn, #markup")) moreTools(false);
+});
+$("#markup").addEventListener("change", () => moreTools(false));
+addEventListener("pagehide", () => saveWork(true));
+const link = new BroadcastChannel("scrivmark-follow:" + projectBase);
 let followTimer = null;
 
 function tell(kind, block) {
@@ -2502,6 +2746,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "r") openRoundBox();
   if (e.key === "c") openCompareBox();
   if (e.key === "Escape") {
+    moreTools(false);
     if (F.open) toggleOutline(false);
     else if (Q.open) toggleQueue(false);
     else if (S.compare) exitCompare();
@@ -2511,7 +2756,7 @@ addEventListener("resize", () => S.st && layoutMargin());
 
 // ------------------------------------------------------------------ live updates
 
-const es = new EventSource("/api/events");
+const es = new EventSource(projectBase + "/api/events");
 es.onmessage = () => load();
 es.onopen = () => { $("#conn").hidden = true; };
 es.onerror = () => { $("#conn").hidden = false; };

@@ -59,19 +59,16 @@ You never need to type git or CLI commands during a review:
    any passage (including reference-list entries) to leave a yellow margin
    **Comment** or a blue **Ask agent** card. Edit comment text or commenter
    attribution freely until handover.
-3. **Decide changes & adjust your view** — click any redline inline (or open
-   **Items** with <kbd>q</kbd>) to **Accept**, **Reject**, or **Undo** changes
-   one by one (with optional *Move to next*) or in bulk. Switch **Markup view**
-   between *All markup*, *Simple markup* (clean prose + red left change bars +
-   comments), *No markup*, and *Original* (the pre-round text). Click **§**
-   (<kbd>o</kbd>) to jump by section or file and toggle resolved comments or
-   source notes.
-4. **Hand back, respond, and merge** — click **Return review…** (or press
-   <kbd>r</kbd>) to inspect the live preflight checklist, edit the AI/review
-   statement, push the branch, and open/update a GitHub PR. Authors open the
-   same round, accept or reject each change (with optional reasons), reply to
-   comments, and either **Close & merge…** into the author branch or **Send back
-   for sign-off…** for another turn.
+3. **Review your edits.** Click a redline or open **Items** (<kbd>q</kbd>).
+   **Keep edit** clears your local highlight and sends the edit to the author
+   on return. **Reject** restores the original where safe. **Move to next**
+   advances from your current passage and wraps at the end. Use **§**
+   (<kbd>o</kbd>) to navigate by section and inspect rendering warnings.
+4. **Hand back, respond, and merge.** Click **Return review…** to check the
+   paper, destination, file list, answered questions and review statement.
+   Choose whether to publish to origin. The authors **Accept** or **Reject**
+   each proposal, reply to comments and either **Close & merge…** into the
+   author branch or **Send back for sign-off…** for another turn.
 5. **Compare versions or import an offline edit** — click **Compare**
    (<kbd>c</kbd>) to inspect a read-only redline between any two git branches,
    tags, or commits — or drag-and-drop an offline-edited `.md`, `.qmd`, or
@@ -84,31 +81,36 @@ You never need to type git or CLI commands during a review:
 
 ### Familiar Word "Review" workflow — over plain text
 
-- **Manuscripts Hub & zero-bash setup.** A lightweight local background service
-  (`systemd --user` on WSL/Linux, `launchd` on macOS — 0% CPU when idle,
-  ~35–45 MB RAM) keeps `http://localhost:8765` ready at all times. Switch
-  manuscripts, browse folders, run `init`, or launch the practice tutorial right
-  in the browser.
-- **Progressive & bulk change triage.** Accept, reject, or undo tracked changes
-  both while reviewing (accept hides local redline while keeping the edit for
-  handover; reject restores the original text with fail-closed undo) and when
-  responding as author.
-- **Four Markup views + display filters.** Switch in-tab between *All markup*,
-  *Simple markup*, *No markup*, and *Original*. Toggle resolved comments and
-  HTML/TeX source notes or jump across sections/files from **§** (<kbd>o</kbd>).
-  A synced second-tab **Reading view** (`/read`, linked in `?`) stays available
-  for dual-monitor reading.
-- **Items panel (<kbd>q</kbd>).** Every change, comment, agent draft, and ask
-  grouped by section, with type/new filters, live handover readiness, and a
-  one-click HTML **Summary** download. <kbd>j</kbd>/<kbd>k</kbd> step through
-  unresolved items.
-- **Compare Documents & offline import (<kbd>c</kbd>).** Compare any two git
-  refs read-only, or "scrivmark" an edited file emailed back from an IDE or
-  Overleaf (normalizing Windows CRLF/BOM automatically) so every offline edit
-  becomes a clickable tracked change.
-- **Nothing is lost on reload.** Unsent comments, replies, and source edits
-  persist in browser storage per round; live updates via SSE keep the page in
-  sync whenever an agent or editor touches the repository.
+- **Manuscripts Hub.** Each project opens at its own local URL, so you can
+  work on different papers in different tabs. Within one checkout, tabs and
+  the CLI still share one Git branch and acting identity. The inbox shows who
+  holds each round, activity in the last exchange and work outstanding. Click
+  through to the next item or open the round. The inbox uses local records.
+  **Fetch from origin** in the round menu (<kbd>r</kbd>) checks for updates.
+- **Setup and recovery.** Arrange the source files in reading order and choose
+  the bibliography. If `scrivmark.toml` is invalid, inspect the error and repair
+  the original in the browser. Scrivmark keeps a backup under `.scrivmark/_/`.
+  Shortcuts check the running Hub's address before opening the browser.
+- **Markup and reading.** Switch between *All markup*, *Simple markup*,
+  *No markup* and *Original*. Original uses the round's base commit. Compare
+  and Original are read-only, including **Items**. Finish any source edit
+  before switching. Open the linked **Reading view** for a second screen.
+- **Items panel (<kbd>q</kbd>).** Filter changes, comments, agent drafts and
+  questions by type or recent activity. Use <kbd>j</kbd>/<kbd>k</kbd> to move
+  between unresolved items, **Show done** to revisit decisions and **Summary**
+  to download the HTML record. On narrow screens, open the toolbar menu for
+  secondary actions.
+- **Compare and import (<kbd>c</kbd>).** Compare Git revisions or preview
+  offline edits. Check each filename against its destination. Each target
+  must be unique and of a compatible type. If you know which revision the
+  collaborator edited, select it to see both sets of changes. Scrivmark merges
+  independent edits and stops on conflicts. Without that revision, the upload
+  replaces each selected file. Importing into an open round backs up replaced
+  files under `.scrivmark/<round>/before-import/`.
+- **Recover unsent work.** The browser saves unsent comments, replies and
+  source edits by project and round when local storage is available. A stale
+  source edit can be copied for recovery. Live updates follow edits made by an
+  agent or another editor.
 
 | Items panel, filtered by type and grouped by section | Clean reading view (in-tab *No markup* or synced second tab) |
 |---|---|
@@ -118,7 +120,8 @@ You never need to type git or CLI commands during a review:
 
 scrivmark treats AI agents (Claude Code, Codex, and Gemini) as first-class
 collaborators using the same review state via structured `--json` CLI commands.
-Every agent action records which system and model wrote it.
+Set `SCRIVMARK_AGENT` to the system and model name, or supply `--by` on
+individual commands, to record attribution.
 
 **When a human is reviewing with an AI assistant:**
 
@@ -128,8 +131,11 @@ Every agent action records which system and model wrote it.
   drafts in bulk.
 - **Ask agent & live selections.** Select text and click **Ask agent** to queue
   blue margin questions, then tell your agent *"check my asks"* (or simply
-  select text and say *"look at my selection"*). Turn any answer into a live
-  comment or tracked wording edit in one click.
+  select text and say *"look at my selection"*). **Answered questions and
+  answers enter the review record, including dismissed cards.** Unanswered
+  questions stay local. You can make an answer a comment. **Apply wording**
+  requires an exact source span with balanced markup. A broader selection
+  remains available for discussion.
 
 **When AI agents are the authors and a human is reviewing:**
 
@@ -149,7 +155,7 @@ Every agent action records which system and model wrote it.
 
 - **LaTeX** (requires `pandoc ≥ 3.7`, checked by `scrivmark doctor`):
   `scrivmark init` finds root `.tex` documents, follows `\input`/`\include`,
-  and locates `\bibliography{...}`. Preambles expand `\newcommand` macros while
+  and locates `\bibliography{...}`. Each root expands its own `\newcommand` macros while
   hiding boilerplate (preamble edits appear above the text); headings and their
   `\label` form one block; `\ref`/`\eqref`/`\cref`/`\autoref` are numbered;
   `%` comments display as toggleable grey source notes; PDF figures render via
@@ -188,9 +194,25 @@ agents and scripts). Run `scrivmark --help` for the complete list.
 | **Setup** | `scrivmark whoami` / `doctor` / `skill --install` | Configures your identity, checks dependencies/updates, and installs the agent guide for Claude, Codex, and Gemini. |
 | **Round** | `scrivmark start` / `abandon` / `request` | Starts a round branch (`review/<id>`), abandons an unreturned round (tagged for recovery), or requests a review. |
 | **Round** | `scrivmark return` / `open <id>` / `respond` / `close` | Hands the review to authors, checks out a round, sends responses for sign-off, or closes and merges into the author branch (`--dry-run` previews safely). |
+| **Decisions** | `scrivmark status --json` / `changes --json` | Read live reviewer edits or the frozen author catalogue. Use `accept`, `reject` or `undo` on author decision IDs. |
 | **Compare** | `scrivmark compare OLD [NEW]` | Previews a redline between two git refs (e.g. `main..HEAD`) or an offline-edited file (`--html -o diff.html`). |
-| **Compare** | `scrivmark import FILE...` | Imports offline-edited file(s) into a new (or `--into-current`) review round as live tracked changes (`--as "Name"`, `--dry-run`). |
+| **Compare** | `scrivmark import FILE...` | Import into a new round or use `--into-current`. Supply `--as "Name"` for the collaborator and `--from-ref REF` for a three-way merge. |
 | **Export** | `scrivmark export [ROUND] [--html] [-o FILE]` | Exports a round's changes, comments, and decisions as Markdown or standalone HTML. |
+
+### Confirm exactly what you previewed
+
+Use `--dry-run --json` on `return`, `respond`, `close`, `abandon` or `import`.
+Inspect the paths, destination and proposed operation. Rerun with the same
+options, replacing `--dry-run` with `--confirm TOKEN` using the preview's
+`confirmation` value. The browser does this automatically. A handover that
+includes files outside the manuscript requires confirmation. Set aside
+unrelated changes before proceeding. Files reverted in earlier commits can
+still travel in the branch history.
+
+If publication is interrupted, reopen the round menu and retry that step
+before doing more work. If a local merge succeeded and the push failed, use
+**Finish closing** on the author branch or `scrivmark close ROUND`. A queued
+GitHub merge must reach the target branch before Scrivmark reports success.
 
 ### Ports, security, and IDE browser panes
 
@@ -230,8 +252,10 @@ The full architecture and design rationale live in
 - Rejecting a change restores original text only when the text and its
   neighbourhood match exactly; otherwise it fails closed without modifying the
   file.
-- Every mutating action checks the revision (`rev`) the user or agent last saw,
-  refusing stale writes rather than overwriting concurrent edits.
+- Browser decisions carry the revision displayed. For CLI decisions, supply
+  `--expect` with the `rev` from `scrivmark status --json`. Whole-file rejection
+  checks the returned bytes and both names of a rename. Author rejections of
+  whole files require Git for recovery.
 
 ### Current limits
 

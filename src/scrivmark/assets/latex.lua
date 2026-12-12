@@ -205,13 +205,32 @@ local function only_notes(para)
   return pandoc.Div(paras, pandoc.Attr("", { "scrv-note" }, { n = nonce }))
 end
 
+local function unexpanded(raw)
+  local name = raw.text:match("^\\(%a+)")
+  if raw.t == "RawInline" and (name == "ref" or name == "eqref") then
+    local target = raw.text:match("{([^{}]+)}")
+    if target then
+      return pandoc.Link({}, "#" .. target, "", { ["reference-type"] = name, reference = target })
+    end
+  end
+  if name and name:match("^cite") then return raw end
+  if name and ({ maketitle = true, label = true, bibliography = true, bibliographystyle = true,
+      printbibliography = true, newpage = true, clearpage = true, pagebreak = true, noindent = true,
+      vspace = true, hspace = true, centering = true })[name] then return {} end
+  local make = raw.t == "RawInline" and pandoc.Code or pandoc.CodeBlock
+  return make(raw.text, pandoc.Attr("", { "scrv-unexpanded" }, { n = nonce }))
+end
+
 local function read(src)
-  local ok, doc = pcall(pandoc.read, defs .. "\n" .. prepare(src), "latex", nil, {})
+  local ok, doc = pcall(pandoc.read, defs .. "\n" .. prepare(src), "latex+raw_tex", nil, {})
   if not ok then
-    return { pandoc.CodeBlock(src, { class = "latex" }) }
+    return { pandoc.CodeBlock(src, pandoc.Attr("", { "scrv-unexpanded" }, { n = nonce })) }
+  end
+  if doc.meta.abstract then
+    doc.blocks:insert(1, pandoc.Div(doc.meta.abstract, { class = "abstract" }))
   end
   local blocks = doc.blocks:walk({ Span = marks, Figure = relabel, Table = relabel, Header = relabel, Para = equations,
-    Math = modern_fonts })
+    Math = modern_fonts, RawInline = unexpanded, RawBlock = unexpanded })
   return blocks:walk({ Para = only_notes })
 end
 

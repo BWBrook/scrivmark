@@ -150,3 +150,24 @@ def test_previews_honour_the_command_options(repo):
     forced = rounds.preflight(repo, force=True)
     assert forced["ready"] is True and any("--force" in n for n in forced["notes"])
     assert rv.id == forced["round"]
+
+
+def test_live_counts_and_named_dismissed_answer_survive_handover(repo, monkeypatch):
+    rv = rounds.start(repo)
+    edit(repo, "120 burrows", "132 burrows")
+    assert json.loads(runner.invoke(app, ["status", "--json"]).output)["live_changes"]["pending"] == 1
+    review.decide_live(rv, "e1", "accepted", "BWB")
+    change, = json.loads(runner.invoke(app, ["changes", "--json"]).output)
+    assert change["stage"] == "live" and change["action"] == "kept"
+    question = review.add_ask(rv, review.anchor_quote(rv, "paper.md", "imperfect detection"), "Check phrasing", "BWB")
+    monkeypatch.setenv("SCRIVMARK_AGENT", "Example Model")
+    answer = runner.invoke(app, ["answer", question["id"], "--body", "Keep this passage.", "--json"])
+    assert json.loads(answer.output)["answered_by"] == "Example Model"
+    review.update_ask(rv, question["id"], done=True)
+    preview = rounds.preflight(repo, push=False)
+    assert any("Example Model" in s for s in preview["notes"])
+    rendered = export.markdown(rv)
+    assert "Live reviewer edits" in rendered and "kept" in rendered and "Example Model" in rendered
+    rounds.return_round(repo, push=False, confirmation=preview["confirmation"])
+    frozen, = json.loads(runner.invoke(app, ["changes", "--json"]).output)
+    assert frozen["stage"] == "frozen" and frozen["state"] == "pending"

@@ -12,6 +12,7 @@
   <div class="bar-left">
     <span class="brand">scrivmark</span>
     <button id="hubbtn" hidden title="Switch manuscript or open folder (m)" aria-haspopup="dialog"><span aria-hidden="true">⌂</span><span id="hubname">Manuscripts</span><span class="caret" aria-hidden="true">▾</span></button>
+    <span id="single-name"></span>
     <span id="mode" class="badge"></span>
     <button id="roundbtn" title="Manage review rounds, hand off, switch branches or persona (r)" aria-haspopup="dialog"><span id="roundid"></span><span class="caret" aria-hidden="true">▾</span></button>
     <span id="conn" class="badge offline" hidden title="The viewer has lost touch with scrivmark serve">offline</span>
@@ -20,6 +21,8 @@
     <span id="counts" class="muted" aria-live="polite"></span>
     <button id="prev" title="Previous item (k)">↑</button>
     <button id="next" title="Next change or comment (j)">↓</button>
+    <button id="morebtn" aria-label="More controls" aria-expanded="false" aria-controls="tools">•••</button>
+    <div id="tools">
     <select id="markup" aria-label="Markup view" title="Switch how tracked changes and comments are displayed">
       <option value="all">All markup</option>
       <option value="simple">Simple markup</option>
@@ -30,6 +33,7 @@
     <button id="outlinebtn" title="Sections and display filters (o)" aria-expanded="false" aria-controls="outline">§</button>
     <button id="queuebtn" title="Everything in this round, filtered (q)" aria-expanded="false" aria-controls="queue">Items</button>
     <button id="help" title="How this works">?</button>
+    </div>
   </div>
 </header>
 <div id="busy" hidden role="status" aria-live="polite"><div class="busybar"></div><span class="busylabel"></span></div>
@@ -69,6 +73,7 @@
     <label><input type="checkbox" id="f-resolved" checked> Show resolved comments</label>
     <label><input type="checkbox" id="f-notes" checked> Show source notes</label>
   </div>
+  <div id="coverage"></div>
   <ol id="outlinelist"></ol>
 </div>
 <dialog id="roundbox" aria-label="Review rounds">
@@ -122,10 +127,10 @@
     <li><b>Read</b> the manuscript as rendered prose. Changes show as <del>deleted</del> and <ins>inserted</ins> text.</li>
     <li><b>Comment:</b> select some text, then press <i>Comment</i>.</li>
     <li><b>Edit:</b> hover over a paragraph and press ✎ to edit its Markdown in place.</li>
-    <li><b>Ask your agent:</b> select text and tell Claude, Codex or Gemini “look at my selection”, or press <i>Ask agent</i>. Asks stay in the margin, in blue, only for you; tell your agent “check my asks” whenever you like, and its answers appear on the cards. <i>Comment from this</i> turns an answer into a comment for the author.</li>
-    <li><b>Decide tracked changes:</b> click any <del>deleted</del>/<ins>inserted</ins> change (or Tab to it and press Enter, or use the <b>Items</b> drawer) to <b>Accept</b> or <b>Reject</b> it one by one, or use the bulk buttons at the top or bottom. In Reviewing mode, accepting keeps your edit and hides its redline (still sent on return), and rejecting restores the original text. Any decision can be undone from the toast or from Items (<i>Show done</i>).</li>
+    <li><b>Ask your agent:</b> select text and tell Claude, Codex or Gemini “look at my selection”, or press <i>Ask agent</i>. Tell your agent “check my asks” to get an answer in the margin. Answered questions travel with the review record even after you dismiss them. Unanswered questions stay local. <i>Comment from this</i> turns an answer into a comment for the author.</li>
+    <li><b>Decide tracked changes:</b> click any <del>deleted</del>/<ins>inserted</ins> change (or Tab to it and press Enter, or use the <b>Items</b> drawer) to decide. Reviewers choose <b>Keep edit</b> to hide markup and send that edit for author approval. Authors choose <b>Accept</b> to approve it. <b>Reject</b> restores the original where safe. See <i>Items → Show done</i> for available undo actions.</li>
     <li><b>Markup view:</b> switch between <i>All markup</i>, <i>Simple markup</i> (clean text with left change bars + comments), <i>No markup</i> (clean reading view in this tab), and <i>Original</i> (the manuscript before this round began). Need a synced second tab on another monitor? <a href="/read" target="scrivmark-read">Open clean reading tab ↗</a>.</li>
-    <li><b>Display &amp; sections (§):</b> toggle resolved comments or source notes, and jump to any section or file.</li>
+    <li><b>Display &amp; sections (§):</b> check source coverage, follow warnings, toggle resolved comments or source notes, and jump to a section or file.</li>
     <li><b>Review rounds:</b> click the round pill at top-left (or press <kbd>r</kbd>) to start a new round, switch rounds or persona, return a review, respond for sign-off, close &amp; merge, or fetch from origin — no terminal needed.</li>
     <li><b>Compare &amp; import offline edits:</b> click <b>Compare</b> (or press <kbd>c</kbd>) to compare any two git versions as a redline, or drop an offline-edited <code>.md</code>/<code>.qmd</code>/<code>.tex</code> file to preview its redline and import it into a review round as live tracked changes.</li>
     <li><b>Items</b> lists every change, comment, draft and ask, by section, with filters; click one to go to it.</li>
