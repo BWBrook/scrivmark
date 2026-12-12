@@ -203,6 +203,7 @@ const Exchange = (() => {
       el("p", {class:"muted"}, "“", t.quote, "”", t.received != null && t.received !== t.quote ?
         " → " + (t.received || "Deleted") : ""),
       ...t.messages.map(m => el("p", {}, m.new ? newTag() : null, el("strong", {}, byline(m.by,m.agent)), " · ", m.body)),
+      ...Evidence.linked(t, data.to.commit, true),
       live() && current ? el("button", {onclick:() => discuss(t)}, "Open discussion") : null);
   }
 
@@ -270,7 +271,7 @@ const Exchange = (() => {
     return [count(c.passages, "changed passage"), count(c.manuscript_files, "manuscript file"),
       c.other_files ? count(c.other_files, "other file") : null,
       c.reasons ? count(c.reasons,"reason") : null, c.discussions ? count(c.discussions,"discussion") : null,
-      c.answers ? count(c.answers, "answer") : null].filter(Boolean).join(" · ");
+      c.answers ? count(c.answers, "answer") : null, c.evidence ? count(c.evidence, "evidence update") : null].filter(Boolean).join(" · ");
   }
 
   async function open(st, turn = null, since = null, index = null) {
@@ -482,6 +483,19 @@ const Exchange = (() => {
         S.compose["response:" + item.id] ? "Finish question" : "Ask about this"), container);
     }
     detail.append(Evidence.exchange(item, path, data));
+    if (!data.preview && !data.closure) {
+      const command = "scrivmark exchange --turn " + data.to.turn + " --since " + data.from.turn + " --item " + item.id + " --json";
+      const copy = el("button", {class:"small", title:"Copy only the command. Run it in this project.", onclick:async () => {
+        try {
+          await navigator.clipboard.writeText(command);
+          copy.textContent = "Command copied";
+        } catch {
+          const fallback = el("input", {class:"ev-command", "aria-label":"Agent command", readonly:"", value:command});
+          copy.replaceWith(fallback); fallback.select();
+        }
+      }}, "Copy agent command");
+      detail.querySelector(".ev-exchange .ex-tools").append(copy);
+    }
     if (path?.source) {
       const source = el("details", {class:"ex-source"}, el("summary", {}, "Source changes in " + path.file));
       source.ontoggle = async () => {

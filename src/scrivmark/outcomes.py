@@ -202,6 +202,8 @@ def _touches(a, b):
 
 
 def _threads(rv, prior, result, new):
+    from .links import Reader
+    reader = Reader(rv.root)
     previous = {t["id"]: t for t in prior.rec["threads"]} if prior else {}
     for t in rv.rec["threads"]:
         a = t["anchor"]
@@ -216,6 +218,16 @@ def _threads(rv, prior, result, new):
         entry = {"id": t["id"], "status": t["status"], "file": a["file"], "quote": a["exact"],
                  "new": any(t.get(k) != prev.get(k) for k in ("messages", "status", "resolved_by", "links")),
                  "messages": messages, "placement": point.get("how", "unplaced")}
+        if t.get("links"):
+            entry["links"] = []
+            recorded = {v["id"]: v for v in prev.get("links", [])}
+            for link in t["links"]:
+                then = recorded.get(link["id"])
+                before = reader.summary(then, result["from"]["commit"]) if then else {}
+                after = reader.summary(link, result["to"]["commit"])
+                after["new"] = any(before.get(k) != after.get(k) for k in ("state", "current_object", "current_file"))
+                entry["new"] |= after["new"]
+                entry["links"].append(after)
         result["threads"].append(entry)
         if point.get("state") == "ok":
             entry.update(received=text[slice(*point["range"])], new_range=point["range"],
@@ -252,7 +264,8 @@ def explain(rv, result, prior_rec, rec):
                             accepted_as_written=sum(foldable(c) and c["new"] for c in result["decisions"]),
                             answers=sum(a["new"] for a in result["answers"]),
                             messages=sum(m["new"] for t in result["threads"] for m in t["messages"]),
-                            discussions=sum(t["new"] for t in result["threads"]))
+                            discussions=sum(t["new"] for t in result["threads"]),
+                            evidence=sum(link["new"] for t in result["threads"] for link in t.get("links", [])))
 
 
 def foldable(c: dict) -> bool:

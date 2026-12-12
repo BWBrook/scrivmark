@@ -138,6 +138,7 @@ class Writes(dict):
     Afterwards `rev` is the watched revision as the transaction left it,
     taken under the lock, for a caller chaining one `expect` through a batch."""
     rev: str | None = None
+    verify = None  # An optional last check of newly selected external inputs.
 
 
 STALE = "The manuscript or review changed since you looked; reload and try again."
@@ -160,6 +161,8 @@ def transaction(root: Path, expect: str | None = None, watched: list[str] | None
                 raise StaleRevision(STALE)
             writes = Writes()
             yield writes
+            if writes and writes.verify:
+                writes.verify()
             if writes and before is not None and revision(root, watched) != before:
                 raise StaleRevision(STALE)
             if writes:

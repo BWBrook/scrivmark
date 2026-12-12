@@ -54,7 +54,8 @@ class Review:
         """Everything a human or agent sees before acting: the manuscript, the
         record, drafts, asks, and local open-round edit state. A revision of
         these is what `--expect` checks."""
-        return [*self.watched(), config.CONFIG, str(config.AS_FILE), self.drafts_rel, self.asks_rel,
+        from . import links
+        return [*self.watched(), *links.guard_files(self), config.CONFIG, str(config.AS_FILE), self.drafts_rel, self.asks_rel,
                 self.accepted_rel, self.reverted_rel]
 
     def rev(self) -> str:
@@ -1152,7 +1153,11 @@ def _thread(rv: Review, tid: str) -> dict:
 
 
 def threads(rv: Review) -> list[dict]:
-    return [dict(t, where=resolve(rv, t["anchor"])) for t in rv.rec["threads"]]
+    from .links import Reader
+    reader = Reader(rv.root)
+    return [dict(t, where=resolve(rv, t["anchor"]),
+                 **({"links": [reader.summary(link) for link in t["links"]]} if t.get("links") else {}))
+            for t in rv.rec["threads"]]
 
 
 def comment(rv: Review, anchor: dict, body: str, who: str, expect: str | None = None,
@@ -1179,6 +1184,9 @@ def add_many(rv: Review, items: list[dict], who: str, expect: str | None = None)
     out = []
     phase = OPEN if any(i.get("draft") for i in items) else LIVE
     with _locked(rv, expect, phase) as writes:
+        if (not expect and any(t.get("links") for t in rv.rec["threads"])
+                and any(i.get("draft") and i.get("by") for i in items)):
+            raise StaleRevision("Review linked evidence first and use --expect to submit drafts.")
         ds = read_json(rv.root / rv.drafts_rel, [])
         for i in items:
             if i.get("draft"):
@@ -1230,6 +1238,8 @@ def reply(rv: Review, tid: str, body: str, who: str, expect: str | None = None,
           agent: str | None = None) -> dict:
     with _locked(rv, expect, LIVE) as writes:
         t = _thread(rv, tid)
+        if t.get("links") and not expect:
+            raise StaleRevision("Check the linked evidence and use --expect with the current review revision.")
         t["messages"].append({"id": record.new_id("m"), "by": who, "at": record.now(), "body": body, **_agent(agent)})
         t["status"] = "open"
         t.pop("resolved_by", None)
@@ -1407,6 +1417,7 @@ def agents(rv: Review, also: str | None = None) -> list[str]:
     names += [a.get("answered_by") for a in answered_asks(rv)]
     for t in rec["threads"]:
         names.append((t.get("resolved_by") or {}).get("agent"))
+        names += [link.get("agent") for link in t.get("links", [])]
         for m in t["messages"]:
             names += [h.get("by") for h in m.get("draft_history", []) if "wording" in h]
             names += [m.get("agent"), m.get("drafted_by")]
@@ -1431,6 +1442,8 @@ def add_draft(rv: Review, anchor: dict, body: str, wording: str | None, expect: 
     if rv.status != "open":
         raise ScrivError("Drafts belong to the reviewer, before the round is returned.")
     with _locked(rv, expect, OPEN) as writes:
+        if by and not expect and any(t.get("links") for t in rv.rec["threads"]):
+            raise StaleRevision("Review linked evidence first and use --expect to submit a draft.")
         ds = read_json(rv.root / rv.drafts_rel, [])
         d = {"id": record.new_id("d"), "anchor": anchor, "body": body, "wording": wording, "at": record.now(), "by": by}
         ds.append(d)
@@ -1716,6 +1729,8 @@ def update_ask(rv: Review, qid: str, answer: str | None = None, done: bool | Non
         if item is None:
             raise ScrivError(f"No ask {qid}")
         if answer is not None:
+            if not expect and any(t.get("links") for t in rv.rec["threads"]):
+                raise StaleRevision("Review linked evidence first and use --expect to answer this question.")
             item.update({"answer": answer, "answered_at": record.now(), "answered_by": by, "wording": wording})
         if done is not None:
             item["done"] = done

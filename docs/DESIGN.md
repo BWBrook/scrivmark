@@ -66,6 +66,15 @@ dependency, a duplicate label or a complex table leaves a visible limitation.
 Source excerpts are bounded. Arithmetic accepts only explicit selections in
 one complete column of bare integers. The result is separate from the table.
 
+A shared evidence link records the source location, Git blob, identity of
+the selected content and any image blob. A short passage also records the
+surrounding words. An attachment starts as `working`. Preflight checks it in
+the exact outgoing tree and binds it to the content commit at handover.
+Changed or ambiguous unsent items need explicit repair or removal. Shared
+originals remain immutable. The exchange compares the two endpoint states
+so an unchanged later reply does not keep surfacing the same change. Live
+revision checks cover the current linked image, including at posting time.
+
 ## Implementation status (16 November 2026, version 0.12)
 
 Built: the round lifecycle over plain git, with pull requests through `gh`;

@@ -852,6 +852,8 @@ def _routes(viewer: Viewer) -> Starlette:
         else:
             result = exchange.read(rv, turn, since)
         viewer.remember_versions(result["from"]["commit"], result["to"]["commit"])
+        if "item" in q:
+            return JSONResponse(exchange.focused(rv, result, q["item"]))
         if "placement" in q:
             return JSONResponse(exchange.placement(rv, result, q["placement"]))
         if "source" in q:
@@ -1055,6 +1057,34 @@ def _routes(viewer: Viewer) -> Starlette:
             kw["new_agent"] = b["agent"]
         return JSONResponse(review.edit_message(rv, b["thread"], b["message"], b["body"], review.who(rv), b.get("rev"), **kw))
 
+    def attach(request: Request, b: dict):
+        from . import links
+
+        rv = viewer.need()
+        viewer.check_render(b)
+        anchor = viewer.anchor_from(rv, b["origin"]) if b.get("origin") and not b.get("thread") else None
+        if b.get("item") is not None and not isinstance(b["item"], dict):
+            raise ScrivError("Select the evidence to attach.")
+        return JSONResponse(links.attach(rv, b["rev"], item=b.get("item"), tid=b.get("thread"),
+                                         anchor=anchor, body=b.get("body", ""), remove=b.get("remove")))
+
+    def linked(request: Request, b: dict):
+        from . import links
+
+        rv = viewer.need()
+        ref = b.get("ref")
+        if ref:
+            with viewer.lock:
+                if (rv.root, ref) not in viewer.evidence_refs:
+                    raise StaleRevision("Reopen the handover to see this evidence.")
+        else:
+            viewer.check_render(b)
+        thread = review._thread(rv, b.get("thread"))
+        link = next((item for item in thread.get("links", []) if item["id"] == b.get("link")), None)
+        if not link:
+            raise ScrivError("No such evidence on this discussion.")
+        return JSONResponse(links.Reader(rv.root).compare(link, ref, images=True))
+
     def thread_status(request: Request, b: dict):
         rv = viewer.need()
         if b.get("reattach"):
@@ -1238,6 +1268,8 @@ def _routes(viewer: Viewer) -> Starlette:
         Route("/api/comment", guard(comment, True), methods=["POST"]),
         Route("/api/reply", guard(reply, True), methods=["POST"]),
         Route("/api/thread", guard(thread_status, True), methods=["POST"]),
+        Route("/api/attach", guard(attach, True), methods=["POST"]),
+        Route("/api/linked", guard(linked), methods=["POST"]),
         Route("/api/message", guard(message, True), methods=["POST"]),
         Route("/api/decide", guard(decide, True), methods=["POST"]),
         Route("/api/contest", guard(contest, True), methods=["POST"]),

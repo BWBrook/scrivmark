@@ -17,6 +17,29 @@ _person = {
 }
 _range = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}
 
+_sha = {"type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"}
+_file = {"type": "string", "minLength": 1, "maxLength": 1024}
+_link = {
+    "type": "object", "additionalProperties": False,
+    "required": ["id", "kind", "file", "line", "end", "identifier", "revision", "object", "blob", "label", "by", "at"],
+    "properties": {
+        "id": {"type": "string", "pattern": "^l-[a-f0-9]{8}$"},
+        "kind": {"enum": ["passage", "table", "figure", "reference", "equation"]},
+        "file": _file, "identifier": {"type": "string", "maxLength": 256},
+        "line": {"type": "integer", "minimum": 1}, "end": {"type": "integer", "minimum": 1},
+        "revision": {"anyOf": [{"const": "working"}, _sha]},
+        "object": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "blob": _sha, "asset": _file, "asset_blob": _sha,
+        "label": {"type": "string", "maxLength": 160},
+        "anchor": {"type": "object", "additionalProperties": False,
+                   "required": ["exact", "prefix", "suffix", "range"],
+                   "properties": {"exact": {"type": "string", "minLength": 1, "maxLength": 480},
+                                  "range": _range, "prefix": {"type": "string", "maxLength": 32},
+                                  "suffix": {"type": "string", "maxLength": 32}}},
+        "by": {"type": "string"}, "at": {"type": "string"}, "agent": {"type": "string"},
+    },
+}
+
 SCHEMA = {
     "type": "object",
     "required": ["scrivmark", "round", "changes", "threads"],
@@ -90,6 +113,7 @@ SCHEMA = {
                 "properties": {
                     "id": {"type": "string"},
                     "status": {"enum": ["open", "resolved"]},
+                    "links": {"type": "array", "maxItems": 16, "items": _link},
                     "resolved_by": {"type": "object", "required": ["by", "at"],
                                     "properties": {"by": {"type": "string"}, "at": {"type": "string"},
                                                    "agent": {"type": "string"}}},
@@ -173,14 +197,42 @@ def new_id(prefix: str) -> str:
 
 
 def path(root: Path, round_id: str) -> Path:
-    return root / REVIEWS / f"{round_id}.json"
+    if not isinstance(round_id, str) or round_id in ("", ".", "..") or Path(round_id).name != round_id or "\0" in round_id:
+        raise ScrivError("Choose a round ID from this project's review history.")
+    target = root / REVIEWS / f"{round_id}.json"
+    if target.is_symlink() or target.parent.is_symlink():
+        raise ScrivError("A review record must be a regular file in this repository.")
+    return target
+
+
+_validator = jsonschema.validators.validator_for(SCHEMA)(SCHEMA)
 
 
 def validate(rec: dict) -> dict:
     try:
-        jsonschema.validate(rec, SCHEMA)
+        _validator.validate(rec)
     except jsonschema.ValidationError as e:
         raise ScrivError(f"Review record is invalid: {e.message} at {list(e.absolute_path)}") from e
+    rnd = rec["round"]
+    versions = {rnd.get(k) for k in ("base", "returned", "closed_source")} | {
+        h.get("commit") for h in rnd.get("handovers", [])}
+    if rnd["status"] != "closed":
+        versions.add("working")
+    for thread in rec["threads"]:
+        seen = set()
+        for link in thread.get("links", []):
+            for field in ("file", "asset"):
+                if field not in link:
+                    continue
+                name = link[field]
+                p = Path(name)
+                if (p.is_absolute() or p.as_posix() != name or name == "." or "\0" in name
+                        or set(p.parts) & {"..", ".git", ".scrivmark", REVIEWS}):
+                    raise ScrivError("An evidence link must name a repository-relative source.")
+            if (link["revision"] not in versions or link["end"] < link["line"] or link["id"] in seen or ("asset" in link) != ("asset_blob" in link)
+                    or (link["kind"] == "passage") != ("anchor" in link)):
+                raise ScrivError("Invalid or duplicate evidence link. Check the source location and identity.")
+            seen.add(link["id"])
     return rec
 
 
@@ -188,7 +240,10 @@ def load(root: Path, round_id: str) -> dict:
     p = path(root, round_id)
     if not p.exists():
         raise ScrivError(f"No review record {p.relative_to(root)}")
-    return validate(json.loads(p.read_text()))
+    rec = validate(json.loads(p.read_text()))
+    if rec["round"]["id"] != round_id:
+        raise ScrivError("The round ID does not match the selected record.")
+    return rec
 
 
 def save(root: Path, rec: dict) -> None:

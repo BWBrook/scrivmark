@@ -326,6 +326,12 @@ def _scan_root(root: Path, depth: int, out: dict[str, Path]) -> None:
             _scan_root(child, depth - 1, out)
 
 
+def inbox() -> list[dict]:
+    """The same local readings as the Hub, without discovery metadata or settings."""
+    return [dict(task, project=p["name"], path=p["path"])
+            for p in list_projects()["configured"] for task in p.get("inbox", [])]
+
+
 def list_projects(current_root: Path | None = None) -> dict:
     st = load_store()
     recent_set = set(st["recent"])

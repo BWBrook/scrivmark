@@ -753,3 +753,17 @@ body.pinned #layout {
   .ev-slot { padding: 12px; }
   .ev-header, .ev-controls { padding: 7px 12px; }
 }
+
+.ev-slot > .dlg-acts { margin-top: 12px; }
+.ev-attach { padding-top: 10px; }
+.ev-attach :is(select,textarea) { display: block; font: inherit; width: 100%; max-width: 100%; margin: 8px 0; }
+.ev-attach textarea { min-height: 100px; }
+.ev-attach [hidden] { display: none; }
+.ev-link-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: 7px 0; }
+.ev-link { font-size: 13px; overflow-wrap: anywhere; text-align: left; white-space: normal; color: var(--accent); }
+.ev-command { width: 100%; }
+#linkbox { width: min(850px, 96vw); max-height: 90dvh; overflow: auto; }
+#linkbox #link-title { overflow-wrap: anywhere; }
+#linkbox .dlg-head { position: sticky; top: 0; background: var(--paper); flex-wrap: wrap; }
+#link-body { padding: 8px 12px; margin: 0; }
+@media (min-width: 760px) { #link-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }

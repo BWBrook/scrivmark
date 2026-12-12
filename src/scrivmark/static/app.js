@@ -213,7 +213,10 @@ async function loadLatest(force) {
     if (preflightbox.open) preflightbox.close();
     if (comparebox.open) comparebox.close();
   }
-  if (S.st && S.key !== st.key) Exchange.close();
+  if (S.st && S.key !== st.key) {
+    Exchange.close();
+    if ($("#linkbox").open) $("#linkbox").close();
+  }
   S.st = st; S.key = st.key;
   if (fresh) restoreWork();
   tool.hidden = true;
@@ -812,6 +815,7 @@ function threadCard(t) {
     t.new ? newTag() : null,
     orphan ? el("div", { class: "warn" }, lostWhy(t)) : null,
     quoteLine(t),
+    ...Evidence.linked(t),
     ...t.messages.map(m => el("div", { class: "msg", "data-m": m.id },
       el("div", { class: "msghead" },
         el("span", { class: "by" }, byline(m.by, m.agent)),
@@ -956,14 +960,26 @@ function closeComposer(key) {
 function replyBox(card, t, restoring = false) {
   if ($("textarea", card)) return;
   const key = `thread:${t.id}`;
-  S.compose[key] = S.compose[key] || { text: "" };
+  const stamp = ScrivmarkReading.fingerprint(JSON.stringify(t.links || []));
+  const draft = S.compose[key] = S.compose[key] || { text: "", stamp };
   const ta = composer(key, "text", "Reply…");
+  const checked = el("div", {class:"dlg-warn"}, "Linked evidence changed while you were replying. Check it before sending. ",
+    el("button", {onclick:() => {
+      draft.stamp = stamp; checked.hidden = true; button.disabled = false; saveWork(true, "compose|" + key); ta.focus();
+    }}, "I checked the evidence"));
+  checked.hidden = draft.stamp === stamp || (!draft.stamp && !t.links?.length);
   const send = async () => {
-    if (!ta.value.trim()) return;
-    try { await api("/api/reply", { thread: t.id, body: ta.value, rev: S.st.rev }); delete S.compose[key]; touched.add(`compose|${key}`); } catch (e) { fail(e); }
+    if (!ta.value.trim() || !checked.hidden || button.disabled) return;
+    button.disabled = true;
+    try {
+      await api("/api/reply", { thread: t.id, body: ta.value, rev: S.st.rev });
+      delete S.compose[key]; saveWork(true, `compose|${key}`);
+    } catch (e) { button.disabled = false; fail(e); }
   };
+  const button = el("button", {class:"primary", onclick:send}, "Send");
+  button.disabled = !checked.hidden;
   ta.addEventListener("keydown", e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) send(); if (e.key === "Escape") closeComposer(key); });
-  card.append(ta, el("div", { class: "acts" }, el("button", { class: "primary", onclick: send }, "Send"),
+  card.append(ta, checked, el("div", { class: "acts" }, button,
     el("button", { onclick: () => closeComposer(key) }, "Cancel")));
   if (!restoring) ta.focus();
   layoutMargin();

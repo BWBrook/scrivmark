@@ -8,7 +8,7 @@ import subprocess
 from datetime import date
 from pathlib import Path
 
-from . import config, gitutil, record, review
+from . import config, gitutil, links, record, review
 from .errors import ScrivError, StaleRevision
 from .review import (BRANCH_PREFIX, Review, active, archive_asks, catalogue, drafts, is_managed,
                      rebase_anchors, require_turn, signoff_edits, threads, undecide)
@@ -401,6 +401,7 @@ def _return_locked(rv: Review, statement: str | None, agent: str | None, snapsho
     _commit_work(root, f"scrivmark: reviewer edits for {rv.id}", snapshot)
     returned = gitutil.rev(root, "HEAD")
     rv.rec["changes"] = catalogue(root, rv.ms, rv.rec["round"]["base"], returned)
+    links.seal(rv.rec, root, returned)
     orphans = rebase_anchors(rv, returned)
     at = record.now()
     rv.rec["round"].update({"status": "returned", "returned": returned, "returned_at": at,
@@ -460,6 +461,7 @@ def _hand_over(root: Path, rv: Review, to: str, agent: str | None) -> dict:
     by = rnd["author"]["initials"] if to == "reviewer" and rnd["author"] else rnd["reviewer"]["initials"]
     rnd.pop("signoff_integration", None)
     head = gitutil.rev(root, "HEAD")
+    links.seal(rv.rec, root, head)
     rebase_anchors(rv, head, snapshots_only=True)
     at = record.now()
     hs = list(rnd.get("handovers") or ([{"to": "author", "at": rnd["returned_at"]}] if rnd.get("returned_at") else []))
@@ -807,6 +809,7 @@ def _close_record(root: Path, rv: Review, force: bool, snapshot: dict) -> dict:
     rv.rec["round"].update({"status": "closed", "closed": record.now(), "closed_source": source})
     if forced:
         rv.rec["round"]["forced"] = True
+    links.seal(rv.rec, root, source)
     rebase_anchors(rv, source, snapshots_only=True)
     archive_asks(rv)
     _record_transition(rv, "close", f"scrivmark: close review round {rv.id}", closing=snapshot)
@@ -1171,6 +1174,8 @@ def _snapshot(rv: Review, step: str, *, push: bool = True, force: bool = False,
         remote = gitutil.git(root, "remote", "get-url", "origin").strip()
     review_refs = branch_status(root, review_branch) if remote else {}
     state["review_status"] = review_refs.get("state")
+    state["link_problems"] = (links.seal(rv.rec, root, tree, inspect=True)
+                              if step in ("return", "respond", "close") and rv.status != "closed" else [])
     state["rev"] = rv.rev()
     state["pending_write"] = (root / LOCAL / "_" / "intent.json").is_file()
     identity = [str(root.resolve()), rv.id, review.me(root), current,
@@ -1182,6 +1187,8 @@ def _snapshot(rv: Review, step: str, *, push: bool = True, force: bool = False,
 
 def _constraints(snapshot: dict, step: str) -> list[dict]:
     issues = []
+    for reason in snapshot.get("link_problems", []):
+        issues.append(_check("evidence", False, reason))
     if snapshot["pending_write"]:
         issues.append(_check("recovery", False, "A local write is unfinished. Recover the save here or run `scrivmark recover`, then preview again."))
     if snapshot["partial"]:

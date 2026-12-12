@@ -1,7 +1,7 @@
 """Read a proposed handover or a verified closure through the exchange engine."""
 from copy import deepcopy
 
-from . import exchange, gitutil, outcomes, review, rounds
+from . import exchange, gitutil, links, outcomes, review, rounds
 from .errors import ScrivError, StaleRevision
 
 
@@ -39,6 +39,7 @@ def _proposed(rv: review.Review, pf: dict) -> dict:
         for c, live in zip(rec["changes"], review.changes(proposed)):
             if c["decision"] is None and live["state"] == "superseded":
                 c["decision"] = "superseded"
+    links.seal(rec, rv.root, pf["tree"])
     review.rebase_anchors(proposed, pf["tree"], snapshots_only=pf["status"] != "open")
     rec["asks"] = pf["asks"]
     return rec

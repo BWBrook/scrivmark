@@ -153,7 +153,7 @@ const Evidence = (() => {
       const d = await request(current(), {item:address, selected});
       if (!slot.isConnected) return;
       const content = card(d);
-      slot.replaceChildren(content, remove);
+      slot.replaceChildren(content, el("div", {class:"dlg-acts"}, attachment(d,slot), remove));
       if (d.state === "ambiguous") showFinder(d);
     } catch (e) {
       if (slot.isConnected) slot.replaceChildren(el("p", {class:"dlg-warn"}, e.message), remove);
@@ -168,7 +168,7 @@ const Evidence = (() => {
     const offline = S.compare?.kind === "offline";
     if (pane.hidden) {
       const range = selection && getSelection()?.rangeCount ? getSelection().getRangeAt(0).cloneRange() : null;
-      origin = {block, range, top:(range || block).getBoundingClientRect().top};
+      origin = {block, range, selection, top:(range || block).getBoundingClientRect().top};
       block.classList.add("pin-origin");
       const back = el("button", {class:"ev-back", onclick:() => close()}, "Back to sentence");
       const find = el("button", {onclick:() => showFinder()}, "Find evidence");
@@ -263,5 +263,97 @@ const Evidence = (() => {
     return holder;
   }
 
-  return {pin, decorate, close, exchange, card, attr};
+
+  function attachment(d, slot) {
+    if (!S.st.round || readonly() || d.revision || d.state !== "located" || d.truncated ||
+        (d.kind === "figure" && !d.asset_blob)) return null;
+    const selected = origin?.selection;
+    const initial = selected || {file:origin.block.dataset.file, lines:origin.block.dataset.lines, text:"", before:""};
+    const where = {file:initial.file, lines:initial.lines, before:initial.before, text:initial.text, rendered:initial.rendered};
+    const key = "response:pin:" + d.object + ":" + ScrivmarkReading.fingerprint(JSON.stringify(where));
+    const shown = S.st;
+    const attach = el("button", {class:"small", onclick:() => {
+      if ($(".ev-attach", slot)) return;
+      const threads = shown.threads.map(t => el("option", {value:t.id}, t.id + " · " + t.messages[0].body.slice(0,65)));
+      const select = el("select", {"aria-label":"Choose discussion"}, el("option", {value:""}, "New question here"), ...threads);
+      const question = el("textarea", {"aria-label":"Question with evidence", placeholder:"What needs checking?"});
+      question.value = S.compose[key]?.text || "";
+      question.oninput = () => {
+        if (question.value) S.compose[key] = {text:question.value}; else delete S.compose[key];
+        saveWork(true, "compose|" + key);
+      };
+      const locator = el("p", {class:"muted small"}, where.rendered ? "About “" + where.rendered.slice(0,100) + "”" :
+        "About the source block at " + where.file + " · " + where.lines);
+      const replace = el("select", {"aria-label":"Repair an unsent attachment"});
+      const update = () => {
+        locator.hidden = question.hidden = !!select.value;
+        const t = shown.threads.find(x => x.id === select.value);
+        const pending = (t?.links || []).filter(x => x.revision === "working" && x.by === shown.me);
+        replace.hidden = !pending.length;
+        replace.replaceChildren(el("option", {value:""}, "Add another attachment"),
+          ...pending.map(x => el("option", {value:x.id}, "Replace " + x.label)));
+      };
+      select.onchange = update;
+      if (shown.threads.some(t => t.id === S.active)) select.value = S.active;
+      update();
+      const message = el("p", {role:"alert", class:"warn"});
+      const submit = el("button", {class:"primary", onclick:async () => {
+        if (!select.value && !question.value.trim()) return question.focus();
+        if (shown !== S.st) { message.textContent = "Check the updated paper and pin the evidence again."; return; }
+        submit.disabled = true;
+        try {
+          const result = await api("/api/attach", {thread:select.value || null, remove:replace.value || null,
+            body:question.value, origin:where, rev:shown.rev, key:shown.key,
+            item:{...attr(d), object:d.object, blob:d.blob, asset:d.asset, asset_blob:d.asset_blob}});
+          if (!select.value) { question.value = ""; question.oninput(); }
+          close(false);
+          await load(true);
+          setActive(result.id);
+          notice("Evidence attached to " + result.id + ". It will travel with this discussion.", 5500);
+        } catch(e) {
+          message.textContent = e.message + " Your unsent wording is kept.";
+          submit.disabled = false;
+        }
+      }}, "Attach evidence");
+      const form = el("div", {class:"ev-attach"}, select, replace, locator, question, message,
+        el("div", {class:"dlg-acts"}, submit, el("button", {onclick:() => { form.remove(); attach.hidden = false; }}, "Cancel")));
+      slot.append(form);
+      attach.hidden = true;
+      if (threads.length) select.focus(); else question.focus();
+    }}, S.compose[key] ? "Finish question with evidence" : "Attach to discussion");
+    return attach;
+  }
+
+  function linked(thread, ref = null, readonlyLink = false) {
+    const box = $("#linkbox");
+    return (thread.links || []).map(link => {
+      const state = link.revision === "working" && link.state === "unchanged" ? "Unsent" :
+        link.state[0].toUpperCase() + link.state.slice(1);
+      const open = el("button", {class:"ev-link", onclick:async e => {
+        e.stopPropagation();
+        const body = $("#link-body");
+        const holder = el("div", {}, "Checking versions…");
+        body.replaceChildren(holder);
+        $("#link-title").textContent = link.label;
+        box.showModal();
+        try {
+          const pair = await api("/api/linked", {ref, key:S.key, thread:thread.id, link:link.id}, "Checking evidence…");
+          if (!holder.isConnected) return;
+          const saved = pair.original ? card(pair.original, "As attached") :
+            el("p", {class:"dlg-warn"}, link.revision === "working" ?
+              "Pending attachment. Check it before handover." : "The original evidence could not be verified.");
+          body.replaceChildren(saved, card(pair.current, ref ? "Selected version" : "Current version"));
+        } catch(error) { holder.textContent = error.message; }
+      }}, (link.new ? "New · " : "") + state + " · " + link.label);
+      const canRemove = !readonlyLink && !readonly() && link.revision === "working" && link.by === S.st.me;
+      return el("div", {class:"ev-link-row"}, open, canRemove ? el("button", {class:"small", onclick:async e => {
+        e.stopPropagation();
+        try {
+          await api("/api/attach", {thread:thread.id, remove:link.id, rev:S.st.rev, key:S.key});
+          await load(true);
+        } catch(error) { fail(error); }
+      }}, "Remove attachment") : null);
+    });
+  }
+  return {pin, decorate, close, exchange, linked, card, attr};
 })();

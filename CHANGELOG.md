@@ -12,6 +12,11 @@ is out, and `scrivmark --version` shows which one you have.
 
 ## Unreleased
 
+- Attach evidence to a discussion and trace the original across clones.
+  A changed source can bring a resolved question back into view. Inspect
+  one item with `exchange --item ID --json`, a source with `evidence` or local
+  work with `inbox --json`. Check `--expect` before replying to linked points.
+
 - Pin figures, tables, equations, references and passages in one margin.
   Compare the evidence saved with each version, add selected counts and
   return to the exact sentence on desktop or a phone.

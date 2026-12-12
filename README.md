@@ -110,6 +110,11 @@ You never need to type git or CLI commands during a review:
   compares versions by identifier. **Compare figure** checks the image even
   if the caption stayed the same. Locating a citation verifies the local
   bibliography entry only. No external sources are fetched.
+- **Attach to discussion.** On a live pin, choose a thread or start a
+  question about the selected sentence. Check, replace or remove an unsent
+  attachment before handover. A later change to the evidence appears in the
+  response even if the question was resolved. Open its evidence label to
+  compare the original and current versions. Resolution stays your call.
 - **Items panel (<kbd>q</kbd>).** Filter changes, comments, agent drafts and
   questions by type or recent activity. Use <kbd>j</kbd>/<kbd>k</kbd> to move
   between unresolved items, **Show done** to revisit decisions and **Summary**
@@ -158,6 +163,11 @@ individual commands, to record attribution.
   shares its history. **Write a separate comment** credits the contributor and
   leaves the original private until you keep or drop it. For the same preview
   in the terminal, run `scrivmark keep --all --dry-run --json`.
+- **One question at a time.** Use **Copy agent command** in a response to
+  copy just an invocation for the current project. The agent can inspect
+  that item, the original evidence and any later changes. Ask what it checked,
+  what remains unverified and what wording it proposes. When an attachment
+  changes, check the new version before sending a saved reply.
 - **Ask agent & live selections.** Select text and click **Ask agent** to queue
   blue margin questions, then tell your agent *"check my asks"* (or simply
   select text and say *"look at my selection"*). **Answered questions and
@@ -210,8 +220,8 @@ it in the Hub to step through the completed record.
 
 ## CLI & launcher reference
 
-Every browser action has a matching CLI command (all supporting `--json` for
-agents and scripts). Run `scrivmark --help` for the complete list.
+The CLI supports structured `--json` output for agents and scripts.
+Private pins, reading marks and position remain in your browser. Run `scrivmark --help` for the complete list.
 
 | Area | Command | What it does |
 |---|---|---|
@@ -224,6 +234,9 @@ agents and scripts). Run `scrivmark --help` for the complete list.
 | **Round** | `scrivmark start` / `abandon` / `request` | Starts a round branch (`review/<id>`), abandons an unreturned round (tagged for recovery), or requests a review. |
 | **Round** | `scrivmark return` / `open <id>` / `respond` / `close` | Hands the review to authors, checks out a round, sends responses for sign-off, or closes and merges into the author branch (`--dry-run` previews safely). |
 | **Decisions** | `scrivmark status --json` / `changes --json` | Read live reviewer edits or the frozen author catalogue. Use `accept`, `reject` or `undo` on author decision IDs. |
+| **Inbox** | `scrivmark inbox --json` | Local Hub actions and freshness without fetching or changing checkouts. |
+| **Evidence** | `scrivmark evidence LABEL --json` | Read a labelled item, search with `--find` or choose a handover with `--turn`. Use the returned `--object` and `--expect` with `--thread` to attach. |
+| **Exchange** | `scrivmark exchange --item ID --json` | Bounded passage, discussion, evidence and allowed actions. Use the live `rev` with `--expect` when replying. |
 | **Compare** | `scrivmark compare OLD [NEW]` | Previews a redline between two git refs (e.g. `main..HEAD`) or an offline-edited file (`--html -o diff.html`). |
 | **Compare** | `scrivmark import FILE...` | Import into a new round or use `--into-current`. Supply `--as "Name"` for the collaborator and `--from-ref REF` for a three-way merge. |
 | **Export** | `scrivmark export [ROUND] [--html] [-o FILE]` | Exports a round's changes, comments, and decisions as Markdown or standalone HTML. |

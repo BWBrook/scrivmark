@@ -475,11 +475,49 @@ def news(as_json: Json = False):
     _emit(n, as_json, "\n".join(lines))
 
 
+@app.command("evidence")
+def evidence_(
+    label: Annotated[Optional[str], typer.Argument(help="Figure, reference, equation or table identifier.")] = None,
+    find: Annotated[str, typer.Option(help="Find a source passage or evidence by text.")] = "",
+    file: Annotated[Optional[str], typer.Option(help="Choose a manuscript source by file and line.")] = None,
+    line: Annotated[Optional[int], typer.Option(help="Source line, starting at 1.")] = None,
+    turn: Annotated[Optional[int], typer.Option(help="Read the selected handover (0 for base).")] = None,
+    thread: Annotated[Optional[str], typer.Option(help="Attach to an existing discussion. Requires --object and --expect.")] = None,
+    object_id: Annotated[Optional[str], typer.Option("--object", help="Evidence identity returned by the earlier inspection.")] = None,
+    remove: Annotated[Optional[str], typer.Option(help="Remove your unsent attachment from --thread.")] = None,
+    by: By = None, expect: Expect = None, as_json: Json = False,
+):
+    """Locate evidence in this paper. No external retrievals or source edits."""
+    from . import evidence, exchange, links
+
+    root = _root()
+    rv = review.active(root) if turn is not None or thread or gitutil.current_branch(root).startswith(review.BRANCH_PREFIX) else None
+    if (file is None) != (line is None) or (remove or object_id) and not thread:
+        raise ScrivError("Use --file and --line together. Use --thread to attach or remove evidence.")
+    if thread and (turn is not None or not expect):
+        raise ScrivError("Inspect current evidence first. Use --thread with --expect for this revision.")
+    ref = exchange.endpoint(rv.rec, turn)["commit"] if turn is not None else None
+    if turn is not None and not ref:
+        raise ScrivError("That version is missing from the round history.")
+    rev = rv.rev() if rv and ref is None else None
+    book = evidence.Library(root, ref)
+    addr = {"identifier": label, **({"file": file, "line": line} if file else {})}
+    item = book.detail(addr, include_image=False) if label or file else None
+    if thread:
+        if item is None and not remove or item and (not object_id or item.get("object") != object_id):
+            raise StaleRevision("Inspect the selected item again and use --object with its evidence identity.")
+        data = links.attach(rv, expect, tid=thread, item=item, remove=remove, agent=_agent(by))
+    else:
+        data = dict(item or book.choices(find), rev=rev)
+    _emit(data, as_json, json.dumps(data, indent=2, ensure_ascii=False))
+
+
 @app.command("exchange")
 def exchange_(
     round_id: Annotated[Optional[str], typer.Argument(help="Round to inspect (default: current round).")] = None,
     turn: Annotated[Optional[int], typer.Option(help="Handover number, starting at 1. Default: latest.")] = None,
     since: Annotated[Optional[int], typer.Option(help="Compare from this handover, or 0 for base.")] = None,
+    item: Annotated[Optional[str], typer.Option(help="Focus on one exchange, discussion or proposal ID.")] = None,
     show_all: Annotated[bool, typer.Option("--all", help="Include all proposals and discussions in text output.")] = False,
     closure: Annotated[Optional[str], typer.Option(help="Inspect closed, merge or later for a sealed round.")] = None,
     as_json: Json = False,
@@ -495,7 +533,21 @@ def exchange_(
         result = previews.closure(rv, since, closure)
     else:
         result = exchange.read(rv, turn, since)
+    if item:
+        data = exchange.focused(rv, result, item)
+        _emit(data, as_json, json.dumps(data, ensure_ascii=False, indent=2))
+        return
     _emit(result, as_json, exchange.describe(result, show_all))
+
+
+@app.command()
+def inbox(as_json: Json = False):
+    """List the local Hub's work by project and round, without fetching or switching."""
+    from . import hub
+
+    result = hub.inbox()
+    _emit(result, as_json, "\n".join(
+        f"{t['project']} · {t['id']} · {t['action']} · {t['freshness']}" for t in result) or "No active reviews.")
 
 
 @app.command("open")
@@ -1167,11 +1219,11 @@ def asks(done: Annotated[Optional[str], typer.Option(help="Dismiss an ask (the h
 def answer(ask_id: str, body: Annotated[str, typer.Option(help="Your answer, shown on the ask's card.")],
            wording: Annotated[Optional[str], typer.Option(help="Replacement for the asked-about passage; the card offers to apply it.")] = None,
            by: Annotated[Optional[str], typer.Option(help="Who answered, e.g. your model name; kept in the round record.")] = None,
-           as_json: Json = False):
+           expect: Expect = None, as_json: Json = False):
     """Answer an ask; the answer appears on its card in the viewer (agents).
     Answered asks are kept in the round record when the round is returned."""
     rv = review.active(_root())
-    a = review.update_ask(rv, ask_id, answer=body, wording=wording, by=_agent(by))
+    a = review.update_ask(rv, ask_id, answer=body, wording=wording, by=_agent(by), expect=expect)
     _emit(a, as_json, f"Answered {a['id']}.")
 
 
