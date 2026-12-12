@@ -12,6 +12,12 @@ is out, and `scrivmark --version` shows which one you have.
 
 ## Unreleased
 
+- Preview the outgoing reply and the target branch separately. New author
+  work requires explicit integration and a fresh review. Preserve the closing
+  source commit, distinguish local from confirmed merges, and prepare a
+  separate reconciliation if the target moves after closure. Interrupted
+  saves can be recovered independently of sending the round.
+
 - **Compare alternatives** previews competing and neighbouring draft wordings,
   contributor histories, resulting paragraphs and the drafts left private.
   `keep --all` skips every conflicting, same-sentence or stale proposal.

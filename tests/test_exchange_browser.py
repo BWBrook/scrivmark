@@ -90,3 +90,37 @@ def test_two_independent_edits_must_be_read_together(repo, view):
     expect(box).not_to_be_visible()
     assert rv.text("paper.md") == "We did not exclude controls. The index was low.\n"
     assert len(review.drafts(rv)) == 2
+
+
+def test_outgoing_reply_and_target_are_distinct_in_the_viewer(repo, monkeypatch, view):
+    from test_receive import reviewed
+
+    reviewed(repo, monkeypatch)
+    page = view()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    checks, box = page.locator("#pf-body"), page.locator("#exchangebox")
+    page.locator("#hint").get_by_text("Send back for sign-off…").click()
+    checks.get_by_text("See what they’ll receive").click()
+    expect(box.locator("h2")).to_have_text("What the reviewer will receive")
+    expect(box.locator(".ex-passage del")).to_have_text("suggests")
+    expect(box.get_by_text("Wording differs")).to_be_visible()
+    expect(box.get_by_text("Ask about this")).to_have_count(0)
+    page.keyboard.press("j")
+    expect(box.locator(".ex-passage ins")).to_have_text("132")
+    expect(box).to_contain_text("Counted again.")
+    box.locator(".ex-source summary").click()
+    expect(box.locator("pre")).to_contain_text("+We visited 132")
+    box.get_by_text("Back to checks").click()
+    checks.get_by_text("Cancel").click()
+    page.locator("#hint").get_by_text("Close & merge…").click()
+    checks.get_by_text("Preview author reply").click()
+    expect(box.locator(".ex-passage del")).to_have_text("suggests")
+    box.get_by_text("Back to checks").click()
+    checks.get_by_text("Preview merge into main").click()
+    expect(box.locator(".ex-passage del")).to_have_text("proves")
+    expect(box.locator(".ex-passage ins")).to_have_text("demonstrates")
+    box.get_by_text("Back to checks").click()
+    checks.get_by_role("button", name="Close & merge", exact=True).click()
+    expect(page.locator("#mode")).to_have_text("Reading", timeout=10000)
+    assert not errors

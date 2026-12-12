@@ -1978,6 +1978,11 @@ function renderRoundBox(info) {
       el("button", { onclick: () => openPreflight("return", info) }, "Send back to authors…"),
     );
   }
+  if (info.needs_integration && !info.retry && ["author", "signoff"].includes(mode)) {
+    curActs.unshift(el("button", { onclick: () => openPreflight("integrate", info) },
+      "Bring in author changes and review…"));
+  }
+  if (info.closure) sections.push(el("div", { class: "dlg-sec" }, closureText(info.closure)));
   if (info.has_remote) {
     curActs.push(el("button", { class: mode === "waiting" ? "primary" : "", onclick: ev => runRoundAction("/api/round/fetch", {}, ev.currentTarget, "Fetching…", r => r.message) }, "Fetch from origin"));
   }
@@ -2048,7 +2053,8 @@ function renderRoundBox(info) {
         el("span", { class: "r-meta", title: r.where }, r.where),
         isCur ? el("span", { class: "muted small" }, "Current")
           : el("button", { onclick: ev => runRoundAction("/api/round/open", { round: r.id }, ev.currentTarget, "Opening…",
-              res => `Opened round ${res.round} (${res.status}).`) }, "Open"));
+              res => `Opened round ${res.round} (${res.status}).` +
+                (res.needs_integration ? " Review new author work in Rounds before handing it over." : "")) }, "Open"));
     });
     sections.push(el("section", { class: "dlg-sec" },
       el("h3", {}, `All rounds (${info.rounds.length})`),
@@ -2089,6 +2095,7 @@ async function runRoundAction(endpoint, payload, btn, busyLabel, successMsg, kee
     if (keepOpen && roundbox.open) openRoundBox();
     const msg = typeof successMsg === "function" ? successMsg(res) : successMsg;
     if (msg) notice(msg, 8000);
+    return res;
   } catch (e) {
     if (preflightbox.open) {
       $("#pf-body").prepend(el("div", { class: "dlg-warn" }, e.message, " ",
@@ -2100,7 +2107,13 @@ async function runRoundAction(endpoint, payload, btn, busyLabel, successMsg, kee
   }
 }
 
+function closureText(c) {
+  return c.label + (c.merge_paths.length ? " · Merge differs from review in " + c.merge_paths.join(", ") : "")
+    + (c.later_paths.length ? " · Later target edits in " + c.later_paths.join(", ") : "");
+}
+
 const PF_META = {
+  integrate: { title: "Review incoming author changes", endpoint: "/api/round/integrate", verb: "Bring in author changes and review", busy: "Integrating…", cls: "primary", push: false },
   return: { title: "Return review", endpoint: "/api/round/return", verb: "Return review", busy: "Returning review…", cls: "primary", push: true },
   sendback: { title: "Send back to authors", endpoint: "/api/round/return", verb: "Send back to authors", busy: "Sending back…", cls: "primary", push: true },
   respond: { title: "Send back for sign-off", endpoint: "/api/round/respond", verb: "Send back for sign-off", busy: "Sending for sign-off…", cls: "primary", push: true },
@@ -2108,7 +2121,7 @@ const PF_META = {
   abandon: { title: "Abandon review round", endpoint: "/api/round/abandon", verb: "Abandon round", busy: "Abandoning round…", cls: "danger", push: false },
 };
 
-async function openPreflight(step, cachedInfo = null, retryRound = null) {
+async function openPreflight(step, cachedInfo = null, retryRound = null, resume = null) {
   if (!S.st || (!S.st.round && !retryRound) || historical()) return;
   if (S.editing) return notice("Finish your source edit before handover.", 5000);
   const isSendBack = step === "return" && S.st.mode === "signoff";
@@ -2119,12 +2132,13 @@ async function openPreflight(step, cachedInfo = null, retryRound = null) {
   if (!preflightbox.open) preflightbox.showModal();
   const state = {
     step,
-    push: cachedInfo ? !!cachedInfo.has_remote : true,
+    push: meta.push && (resume?.push ?? (cachedInfo ? !!cachedInfo.has_remote : true)),
     force: false,
     statement: S.st.mode === "reviewer" && step === "return" ? (S.st.round.statement || "") : null,
   };
 
   let generation = 0;
+  let previous = null;
   preflightbox.refresh = refresh;
   async function refresh() {
     const active = ++generation;
@@ -2146,7 +2160,7 @@ async function openPreflight(step, cachedInfo = null, retryRound = null) {
       el("h3", {}, `${pf.project} · ${S.st.branch} → ${pf.destination || pf.target_branch}`),
       el("div", { class: "muted small" }, `${pf.paths.length} paths in this step (including history) · ${hasRemote && state.push ? "publish to origin" : "local only"}`),
       ...pf.paths.map(path => el("div", { class: pf.outside.includes(path) ? "file-warning" : "" },
-        path, pf.outside.includes(path) ? " · outside manuscript" : "")),
+        path, pf.outside.includes(path) ? " · outside manuscript" : "", pf.history_only.includes(path) ? " · history only" : "")),
       ...(pf.target_paths || []).map(path => el("div", {}, "Incoming from author · " + path)))];
     if (step === "close" && S.st.mode === "signoff") {
       const received = el("div", {class:"ex-tools"}, Exchange.button(S.st));
@@ -2155,9 +2169,53 @@ async function openPreflight(step, cachedInfo = null, retryRound = null) {
         received.append("In the reply · " + Exchange.summary(d));
       }).catch(e => received.append(e.message));
     }
+    if (previous && previous.confirmation !== pf.confirmation) {
+      const changed = [["head", "branch tip"], ["tree", "outgoing files"], ["index", "staging"],
+        ["target_commit", "author target"], ["target_remote", "last fetched target"],
+        ["rev", "review content or local state"]].filter(([k]) => previous[k] !== pf[k]).map(x => x[1]);
+      if (changed.length) nodes[0].prepend(el("p", {class:"dlg-warn", role:"status"},
+        "Changed since the last preview · " + changed.join(", ") + ". Check the new comparison before continuing."));
+    }
+    previous = pf;
+    if (pf.previews?.length) {
+      const actions = el("div", {class:"ex-tools"});
+      for (const info of pf.previews) actions.append(el("button", {
+        onclick:() => Exchange.preview(qs, pf, info), "aria-haspopup":"dialog"
+      }, info.label));
+      nodes[0].append(actions);
+    }
+    if (pf.pending_write) {
+      nodes[0].append(el("button", {onclick:async () => {
+        try {
+          await api("/api/round/recover",{rev:pf.rev});
+          await load(true); await refresh();
+        } catch(e) { nodes[0].append(el("p", {class:"dlg-warn"}, e.message)); }
+      }}, "Recover pending save"));
+    }
+    if (pf.needs_integration && ["close", "respond"].includes(step)) {
+      nodes.push(el("div", { class: "dlg-sec" },
+        el("button", { onclick: () => openPreflight("integrate", cachedInfo, null, {step, push: state.push}) },
+          "Bring in author changes and review…")));
+    }
+    if (pf.closure) nodes.push(el("div", { class: "dlg-sec" }, closureText(pf.closure)));
+    if (pf.reconciliation) {
+      const {sealed, target, paths} = pf.reconciliation;
+      nodes.push(el("section", { class: "dlg-sec" },
+        el("h3", {}, "Sealed review and current target"), ...paths.map(p => el("div", {}, p)),
+        el("button", { onclick: async () => {
+          try {
+            const result = await api("/api/compare", {kind: "refs", base: sealed, target}, "Comparing versions…");
+            S.compare = {kind: "refs", result};
+            preflightbox.close();
+            if (roundbox.open) roundbox.close();
+            draw();
+          } catch (e) { fail(e); }
+        } }, "Review the difference before reconciling")));
+    }
     if (pf.asks?.length) nodes.push(el("details", { class: "dlg-sec" },
       el("summary", {}, `${pf.asks.length} answered questions will be shared, including dismissed cards`),
       ...pf.asks.map(a => el("div", {}, el("b", {}, a.question),
+        a.alternative_to ? el("span", {class:"muted"}, " · Other saved answer") : null,
         el("p", {}, (a.answered_by || "Unnamed agent") + " · " + a.answer)))));
     if (state.statement !== null) {
       const stIn = el("input", { type: "text", class: "dlg-input", value: state.statement, placeholder: "Review & AI disclosure statement" });
@@ -2216,10 +2274,14 @@ async function openPreflight(step, cachedInfo = null, retryRound = null) {
         if (step === "return" && !isSendBack) return `Returned round ${res.round} (${res.changes} change${res.changes === 1 ? "" : "s"}, ${res.threads} comment${res.threads === 1 ? "" : "s"}).` + (res.pr ? " Pull request updated." : res.pr_error ? ` ${res.pr_error}` : "");
         if (step === "return" && isSendBack) return `Sent round ${res.round} back to the authors.`;
         if (step === "respond") return `Sent round ${res.round} back to the reviewer for sign-off.`;
-        if (step === "close") return `Closed round ${res.round} and merged into ${res.merged_into}.`;
+        if (step === "integrate") return "Brought in author changes. Review the updated round." +
+          (res.invalidated.length ? " Decide again: " + res.invalidated.join(", ") : "");
+        if (step === "close") return `Closed round ${res.round} · ${res.merged_into} · ${closureText(res.closure)}`;
         if (step === "abandon") return `Abandoned round ${res.round} (recoverable at tag ${res.tag}).`;
         return "Done.";
-      }).finally(() => delete preflightbox.dataset.busy);
+      }).finally(() => delete preflightbox.dataset.busy).then(res => {
+        if (res && step === "integrate") openPreflight(resume?.step || "close", cachedInfo, null, resume);
+      });
     } }, meta.verb);
     confirmBtn.disabled = !pf.ready || !pf.confirmation;
 

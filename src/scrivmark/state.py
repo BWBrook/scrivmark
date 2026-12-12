@@ -96,7 +96,9 @@ def recover(root: Path) -> list[str]:
     ip = _intent_path(root)
     if not ip.exists():
         return []
-    intent = json.loads(ip.read_text())
+    intent = read_json(ip, None)
+    if not isinstance(intent, dict):
+        raise ScrivError("The pending save is unreadable. Keep its intent file and inspect the local changes.")
     files = intent.get("files")
     todo, clash = [], []
     if not isinstance(files, dict) or intent.get("head") != _head(root):
@@ -104,6 +106,17 @@ def recover(root: Path) -> list[str]:
         # happens to match is not the file the write was for
         clash, files = sorted(files if isinstance(files, dict) else intent), {}
     for rel, entry in files.items():
+        path = Path(rel)
+        try:
+            payload = _decode(entry["data"])
+            valid = payload is None or isinstance(payload, (str, bytes))
+        except (ValueError, KeyError, TypeError):
+            valid = False
+        if (not path.parts or path.is_absolute() or ".." in path.parts or ".git" in path.parts
+                or (root / path).resolve() != root.resolve() / path or not valid
+                or "post" not in entry or _digest(payload) != entry["post"]):
+            clash.append(rel)
+            continue
         now = _on_disk(root / rel)
         if now == entry.get("post"):
             continue
@@ -167,7 +180,7 @@ def _encode(v):
 
 
 def _decode(v):
-    return base64.b64decode(v["b64"]) if isinstance(v, dict) else v
+    return base64.b64decode(v["b64"], validate=True) if isinstance(v, dict) else v
 
 
 def read_json(path: Path, default):

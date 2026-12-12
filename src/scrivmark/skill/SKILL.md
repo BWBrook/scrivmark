@@ -49,7 +49,12 @@ Rounds already returned are never affected: their record is frozen.
     `exchange --all` includes routine acceptances in the text report.
     A question is a comment or reply. Contesting reopens a decision and can
     restore rejected text. Only contest an intended decision.
-  - Preview `return`, `respond`, `close` and `abandon` with `--dry-run --json`.
+  - Preview `return`, `respond`, `integrate`, `close` and `abandon` with `--dry-run --json`.
+    Compare the proposed `comparisons.outgoing` with `comparisons.candidate`
+    and inspect answered Asks, including dismissed ones. If `needs_integration`,
+    review `scrivmark integrate --dry-run --json`. Use `integrate --confirm TOKEN`
+    to bring in that exact author tip. Inspect the merged files, any
+    invalidated decisions and a fresh preview before continuing.
     Check `paths`, `outside`, `history_only`, `target_paths`, `destination`,
     `publication` and `asks` where present. Check the manuscript and Git diff
     too. To proceed, rerun the same command and options with
@@ -58,6 +63,12 @@ Rounds already returned are never affected: their record is frozen.
     preview on drift. `resumed` identifies an interrupted operation whose
     saved record and tree still match. From the author branch, use
     `close ROUND` to finish pushing an interrupted local merge.
+    If the target diverged after closure, preserve both branches. Preview a
+    separate branch via `reconcile ROUND --dry-run --json`. Confirm only when a
+    separate reconciliation is intended. It creates a local branch for review.
+    Retry closure once the target contains the sealed review. Check `closure`
+    for local, pending or last-fetched confirmation. Inspect `exchange ROUND
+    --closure closed`, `--closure merge` and `--closure later` separately.
   - For an offline import, use `--from-ref REF` when you know which Git
     version the collaborator edited. Check `mapping`, `base_commit` and
     `conflicts` before using `--confirm`. Without a starting revision each

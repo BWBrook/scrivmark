@@ -267,11 +267,23 @@ this turn puts back is recognised by its hash, bound to that commit
 Without `gh`, the whole lifecycle still works over plain `git push` and
 `git fetch`; `gh` adds the PR, its notifications and the remote merge.
 
-**Author branch moved during the round.** `open` and `close` merge the author
-branch into the round branch with ordinary `git merge`, and record the
-**integrated commit**. Units whose `R` ranges the merge touched lose any
-decision and return to undecided; units that can no longer be located are
-listed as conflicts for a person or agent to settle in source.
+**Author branch moved during the round.** Opening fetches and fast-forwards
+the round when possible. Incoming author work gets its own preview and an
+explicit `integrate` action. Checkpoint the selected work, merge the pinned
+target and compare both sides of the merge. Preserve existing author rewrites
+and record which earlier acceptances were invalidated. A clean sign-off merge
+records its own baseline for the sign-off guard. Return a conflict to the
+authors. After integration, recheck the outgoing changes and merge candidate.
+
+**Closure.** The record-only child of `closed_source` seals the round. Verify
+its parent, tree and record, then follow the target's first-parent history
+back to the first revision containing that child. Report the differences
+at the merge separately from later edits. Display confirmation on origin only
+when the fetched target contains the seal. A target that has advanced without
+the seal blocks a retry, even with force. A separate reconciliation preview
+can create a new, local two-parent branch using the exact reviewed tree.
+It leaves the existing branches and receipt intact. Publication of that
+branch follows the project's ordinary review process.
 
 ## Author decisions
 
@@ -329,6 +341,7 @@ from `R` to the working tree.
     "base": "<sha B>",
     "returned": "<sha R>",
     "integrated": "<sha of author branch last merged in>",
+    "closed_source": "<content commit immediately before the closing record>",
     "status": "returned",
     "statement": "Reviewed by Barry W. Brook working with Claude (Opus 5.5) and Codex."
   },

@@ -94,6 +94,9 @@ const Exchange = (() => {
           c.received != null ? [el("dt", {}, data.preview ? "Preview" : "Received"),
             el("dd", {}, c.received || "Deleted")] : null),
       c.because ? el("p", {}, c.because) : null,
+      ...(c.invalidated || []).map(k => el("p", {}, "Bringing in " + k.integrated.slice(0,8) +
+        " invalidated an earlier " + (k.was.decision === "accepted" ? "acceptance" : "decision") +
+        (k.was.because ? " · " + k.was.because : ""))),
       ...(c.contested || []).map(k => el("p", {}, byline(k.by,k.agent) + " contested " + k.was.decision +
         (k.was.because ? " (“" + k.was.because + "”)" : "") + " · " + k.because)),
       live() && same && S.st.mode === "signoff" && ["accepted","rejected"].includes(c.decision)
@@ -201,6 +204,40 @@ const Exchange = (() => {
     }
   }
 
+  async function preview(qs, pf, option) {
+    const my = ++ticket;
+    title.textContent = option.label;
+    body.replaceChildren(el("p", {class:"ex-pad"}, "Checking the proposed files…"));
+    box.showModal();
+    const q = new URLSearchParams(qs);
+    q.set("preview", option.scope);
+    q.set("confirmation", pf.confirmation);
+    try {
+      const result = await api("/api/preflight?" + q, undefined, "Preparing preview…");
+      if (my !== ticket || !box.open) return;
+      data = result;
+      query = q;
+      all = false; clean = false; selected = 0; prepare();
+      drawPanel();
+      if (result.scope === "reconcile") {
+        const save = el("button", {onclick:async () => {
+          save.disabled = true;
+          try {
+            const done = await api("/api/round/reconcile", {rev:pf.rev, round:qs.get("round"),
+              push:qs.get("push") === "1", force:qs.get("force") === "1", confirmation:result.confirmation});
+            note.textContent = done.message;
+          } catch(e) { note.textContent = e.message; }
+        }}, "Create local branch");
+        const note = el("div", {class:"ex-pad", role:"status"}, "Prepare " + result.branch +
+          " for review. Both branches and the current checkout stay unchanged. Nothing is pushed. ",save);
+        body.prepend(note);
+      }
+    } catch(e) {
+      if (my === ticket) body.replaceChildren(el("p", {class:"ex-pad dlg-warn", role:"alert"}, e.message),
+        el("button", {onclick:() => { box.close(); preflightbox.refresh?.(); }}, "Refresh preview"));
+    }
+  }
+
   function version(n) {
     return !n ? "Base" : (n % 2 ? "Return " : "Response ") + Math.ceil(n / 2);
   }
@@ -225,6 +262,16 @@ const Exchange = (() => {
   }
 
   function toolbar() {
+    if (data.preview || data.closure) {
+      return el("div", {class:"ex-tools"},
+        el("strong", {}, data.preview ? "Preview" : data.closure.label),
+        el("span", {class:"muted small"}, data.from.commit.slice(0,8) + " → " +
+          (data.to.tree ? "proposed tree " : "") + data.to.commit.slice(0,8)),
+        el("span", {class:"muted small"},summary(data)),
+        data.decisions.length || data.threads.length || data.answers.length ?
+          el("button", {onclick:() => { all = !all; selected = 0; prepare(); drawPanel(); }},
+            all ? "Changes only" : "All changes") : null);
+    }
     const start = data.from.turn, end = data.to.turn;
     const from = el("select", { "aria-label": "Compare from handover", onchange: () => open(S.st, end, +from.value) },
       ...Array.from({length:end}, (_, i) => el("option", { value:i }, version(i))));
@@ -244,8 +291,9 @@ const Exchange = (() => {
 
   function drawPanel() {
     const list = changes();
-    title.textContent = data.to.turn === data.turns && data.from.turn === data.turns - 1
-      ? label(S.st) : "Compare handovers";
+    title.textContent = data.title || (data.to.turn === data.turns && data.from.turn === data.turns - 1
+      ? label(S.st) : "Compare handovers");
+    box.querySelector("[data-close]").textContent = $("#preflightbox").open ? "Back to checks" : "Back to review";
     const nav = el("nav", { class:"ex-list", "aria-label":"Changed passages and files" });
     list.forEach((item,i) => {
       const change = item.label || (item.kind === "file" ? item.file : short(item.before,42) + " → " + short(item.after,42));
@@ -261,7 +309,7 @@ const Exchange = (() => {
       el("div", {class:"ex-split"}, detail, nav));
     if (list.length) showItem();
     else detail.append(el("p", {}, data.coverage.issues.length ? "No changed paths found. Check the limitations above." :
-      "No manuscript or other file changes between these handovers."), ...(folded.length ?
+      "No manuscript or other file changes between these versions."), ...(folded.length ?
         [el("p", {}, count(folded.length, "proposal") + " accepted as written. Expand the list to read the reasons.")] : []));
   }
 
@@ -332,7 +380,7 @@ const Exchange = (() => {
         if (!source.open || source.childElementCount > 1) return;
         const pre = el("pre", {}, "Loading source…");
         source.append(pre);
-        try { pre.textContent = (await api("/api/exchange?" + query + "&source=" +
+        try { pre.textContent = (await api((data.preview ? "/api/preflight?" : "/api/exchange?") + query + "&source=" +
               data.items.find(x => x.file === item.file).id)).diff; }
         catch (e) { pre.textContent = e.message; }
       };
@@ -347,5 +395,5 @@ const Exchange = (() => {
     if (e.key === "j" || e.key === "k") { e.preventDefault(); choose(selected + (e.key === "j" ? 1 : -1)); }
   });
   box.addEventListener("close", () => { ticket++; data = null; body.replaceChildren(); });
-  return { button, open, summary, close: () => { if (box.open) box.close(); } };
+  return { button, open, preview, summary, close: () => { if (box.open) box.close(); } };
 })();

@@ -9,7 +9,7 @@ from typing import Annotated, Optional
 import typer
 
 from . import config, gitutil, latex, review, rounds
-from .errors import ScrivError
+from .errors import ScrivError, StaleRevision
 from .state import ensure_ignored, local_dir, read_json, revision
 
 app = typer.Typer(
@@ -57,6 +57,7 @@ def _preview(command: str, pf: dict, as_json: bool) -> None:
         hint = {"return": "`scrivmark return --dry-run` previews the next step",
                 "close": "`scrivmark close --dry-run` previews the next step",
                 "respond": "`scrivmark respond --dry-run` previews the next step",
+                "integrate": "`scrivmark integrate --dry-run` previews the author changes",
                 None: "nothing is left to do"}[pf["transition"]]
         raise ScrivError(f"Round {pf['round']} is {pf['status']}, so `scrivmark {command}` does not apply; {hint}.")
     lines = [f"Round {pf['round']}: preview of `scrivmark {command}` (nothing is changed)"]
@@ -73,8 +74,29 @@ def _preview(command: str, pf: dict, as_json: bool) -> None:
         lines.append(f"  Author branch: {pf['target_branch']} · {pf.get('target_commit') or 'new branch'}")
     lines += [f"  {p}" + (" (outside manuscript)" if p in pf["outside"] else "") for p in pf["paths"]]
     lines += [f"  Incoming from author: {p}" for p in pf.get("target_paths", [])]
+    if pf.get("closure"):
+        lines.append("  " + pf["closure"]["label"])
+    if pf.get("reconciliation"):
+        lines += [f"  Sealed round versus current target: {p}" for p in pf["reconciliation"]["paths"]]
     lines += [f"  Shared exchange with {a.get('answered_by') or 'unnamed agent'}: {a['question']} → {a['answer']}"
               for a in pf.get("asks", [])]
+    if pf.get("previews"):
+        from . import exchange, previews
+
+        rv = review.active(_root(), pf["round"])
+        pf["comparisons"] = {}
+        for option in pf["previews"]:
+            scope = option["scope"]
+            try:
+                data = previews.preview(rv, pf, scope)
+            except StaleRevision:
+                raise
+            except ScrivError as e:
+                pf["notes"].append(f"{option['label']} unavailable. {e}")
+                continue
+            pf["comparisons"][scope] = data
+            if not as_json:
+                lines.append(exchange.describe(data))
     lines += [f"  Note: {n}" for n in pf["notes"]]
     lines.append("Ready. This will:" if pf["ready"] else "Not ready. Once cleared, this will:")
     lines += [f"  - {w}" for w in pf["will"]]
@@ -371,6 +393,42 @@ def _handover_text(info: dict) -> str:
 
 
 @app.command()
+def reconcile(round_id: Annotated[Optional[str], typer.Argument()] = None,
+              push: Annotated[bool, typer.Option(help="Check origin when preparing. Nothing is pushed.")] = True,
+              dry_run: DryRun = False, confirm: Confirm = None, as_json: Json = False):
+    """Preview or prepare a separate local branch after a sealed round's target has moved."""
+    from . import exchange, previews
+
+    rv = review.active(_root(), round_id)
+    if dry_run:
+        plan = previews.reconcile_preview(rv, rounds.preflight(rv.root, rv.id, step="close", push=push))
+        _emit(plan, as_json, exchange.describe(plan) + f"\nCreate {plan['branch']} locally with --confirm {plan['confirmation']}")
+    else:
+        info = previews.prepare_reconciliation(rv, confirm, push)
+        _emit(info, as_json, info["message"])
+
+
+@app.command()
+def recover(expect: Expect = None, as_json: Json = False):
+    """Finish an interrupted local save without initiating a new change."""
+    result = rounds.recover_round(review.active(_root()), expect)
+    _emit(result, as_json, "Recovered the pending save. Review the paper again." if result["recovered"]
+          else "There is no unfinished save.")
+
+
+@app.command()
+def integrate(dry_run: DryRun = False, confirm: Confirm = None, as_json: Json = False):
+    """Preview new author work, then bring it into the round for review with --confirm TOKEN."""
+    if dry_run:
+        _preview("integrate", rounds.preflight(_root(), push=False, step="integrate"), as_json)
+    info = rounds.integrate_round(_root(), confirmation=confirm)
+    msg = f"Integrated {info['target_commit'][:12]} into round {info['round']} locally."
+    if info["invalidated"]:
+        msg += "\nDecide these changes again: " + ", ".join(info["invalidated"])
+    _emit(info, as_json, msg + "\nReview the result and run a fresh preview before handing it over.")
+
+
+@app.command()
 def respond(push: Annotated[bool, typer.Option(help="Push the round to origin if there is one.")] = True,
             by: By = None, dry_run: DryRun = False, confirm: Confirm = None, as_json: Json = False):
     """Hand the round back to the reviewer to sign off (authors). Every change
@@ -423,12 +481,20 @@ def exchange_(
     turn: Annotated[Optional[int], typer.Option(help="Handover number, starting at 1. Default: latest.")] = None,
     since: Annotated[Optional[int], typer.Option(help="Compare from this handover, or 0 for base.")] = None,
     show_all: Annotated[bool, typer.Option("--all", help="Include all proposals and discussions in text output.")] = False,
+    closure: Annotated[Optional[str], typer.Option(help="Inspect closed, merge or later for a sealed round.")] = None,
     as_json: Json = False,
 ):
     """Inspect actual changes between saved handovers, independent of local edits."""
     from . import exchange
 
-    result = exchange.read(review.active(_root(), round_id), turn, since)
+    rv = review.active(_root(), round_id)
+    if closure:
+        from . import previews
+        if turn is not None or (closure != "closed" and since is not None):
+            raise ScrivError("Use --since only with --closure closed. Omit --turn when comparing closure.")
+        result = previews.closure(rv, since, closure)
+    else:
+        result = exchange.read(rv, turn, since)
     _emit(result, as_json, exchange.describe(result, show_all))
 
 
@@ -452,10 +518,8 @@ def open_(round_id: Annotated[str, typer.Argument(help="Round id, e.g. 2026-11-0
         msg += ("\nIt is the other side's turn, so the round is read-only for you here until it comes back."
                 + (f" Acting for the authors? `scrivmark open {info['round']} --as \"Name\"`."
                    if info["status"] == "returned" else ""))
-    if info["merged"]:
-        msg += "\nBrought in newer work from the author branch."
-    if info["invalidated"]:
-        msg += f"\nThese accepted changes were disturbed by that merge and are now undecided: {', '.join(info['invalidated'])}"
+    if info["needs_integration"]:
+        msg += "\nThe author branch has changed. Run `scrivmark integrate --dry-run` to inspect it before merging."
     _emit(info, as_json, msg + "\nRun `scrivmark serve` to work through it.")
 
 
@@ -469,9 +533,15 @@ def close(round_id: Annotated[Optional[str], typer.Argument(help="Round to finis
         _preview("close", rounds.preflight(_root(), round_id, push=push, force=force, step="close"), as_json)
     info = rounds.close_round(_root(), force, push, round_id, confirmation=confirm)
     d = info["decisions"]
-    _emit(info, as_json, f"Closed round {info['round']} and merged it into {info['merged_into']}: "
-          f"{d['accepted']} accepted, {d['rejected']} rejected, {d['superseded']} superseded by your edits.\n"
-          f"The review record stays in reviews/{info['round']}.json.")
+    evidence = info["closure"]
+    msg = (f"Closed round {info['round']} · {evidence['label']} · {info['merged_into']}. "
+           f"{d['accepted']} accepted, {d['rejected']} rejected, {d['superseded']} superseded by your edits.\n"
+           f"The review record stays in reviews/{info['round']}.json.")
+    if evidence["merge_paths"]:
+        msg += "\nThe merge differs from the sealed review in " + ", ".join(evidence["merge_paths"])
+    if evidence["later_paths"]:
+        msg += "\nLater target edits affect " + ", ".join(evidence["later_paths"])
+    _emit(info, as_json, msg)
 
 
 @app.command("export")

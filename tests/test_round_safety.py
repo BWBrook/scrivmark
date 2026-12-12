@@ -57,10 +57,10 @@ def test_mistaken_retry_cannot_publish_only_the_rejection(repo, origin, monkeypa
 
 def test_pending_handover_requires_identical_files_and_decisions(repo, origin, monkeypatch, tmp_path):
     rv = _rejection(repo, monkeypatch)
-    git(repo, "remote", "set-url", "origin", str(tmp_path / "unavailable.git"))
+    git(repo, "remote", "set-url", "--push", "origin", str(tmp_path / "unavailable.git"))
     with pytest.raises(ScrivError, match="push"):
         rounds.respond(repo)
-    git(repo, "remote", "set-url", "origin", str(origin))
+    git(repo, "remote", "set-url", "--push", "origin", str(origin))
     assert rounds.retry_step(repo, rv.id) == "respond"
     pf = rounds.preflight(repo, step="respond")
     assert pf["ready"] and pf["resumed"]
@@ -84,6 +84,7 @@ def test_target_push_can_be_retried_after_the_local_merge(repo, origin, monkeypa
     hook.unlink()
     pf = rounds.preflight(repo, rv.id, step="close")
     assert pf["resumed"] and pf["ready"]
+    assert pf["closure"]["status"] == "merged_local"
     rounds.close_round(repo, round_id=rv.id, confirmation=pf["confirmation"])
     assert gitutil.rev(origin, "main") == before == gitutil.rev(repo, "HEAD")
     assert rounds.retry_step(repo, rv.id) is None
@@ -123,9 +124,13 @@ def test_github_close_requires_verified_pr_and_published_merge(repo, origin, mon
         return
     head = gitutil.rev(origin, branch)
     assert calls[-1] == ["gh", "pr", "merge", "123", "--merge", "--match-head-commit", head]
+    assert rounds.closure_status(repo, review.active(repo).rec)["status"] == "awaiting_remote_merge"
+    with pytest.raises(ScrivError, match="Awaiting remote"):
+        rounds.close_round(repo)
     git(origin, "update-ref", "refs/heads/main", head, main)
     git(origin, "update-ref", "-d", f"refs/heads/{branch}")
-    assert rounds.close_round(repo)["merged_into"] == "main"
+    result = rounds.close_round(repo)
+    assert result["merged_into"] == "main" and result["closure"]["status"] == "confirmed_origin"
     assert gitutil.current_branch(repo) == "main"
     assert gitutil.rev(repo, "main") == head
     assert rounds.retry_step(repo, rv.id) is None
@@ -220,6 +225,7 @@ def test_committed_outside_files_require_confirmation_only_for_their_handover(re
     git(repo, "commit", "-qm", "Independent author changes")
     monkeypatch.setenv("SCRIVMARK_AS", "Author Smith")
     rounds.open_round(repo, rv.id)
+    rounds.integrate_round(repo, confirmation=rounds.preflight(repo, step="integrate")["confirmation"])
     review.decide_all(review.active(repo), "accepted", "AS")
     git(repo, "commit", "-qam", "Accept reviewed data")
     assert not rounds.preflight(repo, step="close")["outside"]
@@ -315,7 +321,20 @@ def test_signoff_blockers_precede_integration(repo, monkeypatch):
     assert git(repo, "rev-parse", "HEAD") == head
     review.set_thread(review.active(repo), t["id"], "resolved", who="BWB")
     assert rounds.preflight(repo)["target_paths"] == ["paper.md"]
-    rounds.close_round(repo, push=False)
+    with pytest.raises(ScrivError, match="integrate"):
+        rounds.close_round(repo, push=False, force=True)
+    edit(repo, "120 burrows", "128 burrows")
+    pf = rounds.preflight(repo, step="integrate")
+    assert not pf["ready"] and pf["blockers"][0]["kind"] == "signoff_edits"
+    with pytest.raises(ScrivError, match="sign-off"):
+        rounds.integrate_round(repo, confirmation=pf["confirmation"])
+    edit(repo, "128 burrows", "120 burrows")
+    rounds.integrate_round(repo, confirmation=rounds.preflight(repo, step="integrate")["confirmation"])
+    pf = rounds.preflight(repo, step="close")
+    assert pf["ready"] and pf["last_turn"] == 2 and pf["candidate_tree"] == pf["tree"]
+    result = rounds.close_round(repo, push=False)
+    assert result["closure"]["status"] == "merged_local"
+    assert git(repo, "rev-parse", result["closure"]["closed_source"] + "^{tree}").strip() == pf["candidate_tree"]
     assert "suggests that" in git(repo, "show", "main:paper.md")
 
 
@@ -362,9 +381,143 @@ def test_published_close_refreshes_author_branch_before_finalising(repo, origin,
     assert not gitutil.ok(origin, "cat-file", "-e", f"main:{rv.record_rel}")
     pf = rounds.preflight(repo, step="close")
     assert pf["target_status"] == "behind" and pf["target_paths"] == ["paper.md"]
-    rounds.close_round(repo, confirmation=pf["confirmation"])
+    assert not pf["ready"] and pf["needs_integration"]
+    with pytest.raises(ScrivError, match="integrate"):
+        rounds.respond(repo)
+    rounds.integrate_round(repo, confirmation=rounds.preflight(repo, step="integrate")["confirmation"])
+    with pytest.raises(StaleRevision):
+        rounds.close_round(repo, confirmation=pf["confirmation"])
+    rounds.close_round(repo, confirmation=rounds.preflight(repo, step="close")["confirmation"])
     assert "# New methods" in git(origin, "show", "main:paper.md")
     assert "proves that" in git(origin, "show", "main:paper.md")
+
+
+def test_closure_in_a_fresh_clone_distinguishes_the_merge_from_later_edits(repo, origin, monkeypatch):
+    rv = _rejection(repo, monkeypatch)
+    pf = rounds.preflight(repo, step="close")
+    assert pf["last_content"] == rv.rec["round"]["returned"] and pf["last_turn"] == 1
+    result = rounds.close_round(repo, confirmation=pf["confirmation"])["closure"]
+    merged = gitutil.rev(repo, "main")
+    assert result["merge_commit"] == merged
+    assert gitutil.rev(repo, "main^2") == result["closed_commit"]
+    assert gitutil.rev(repo, "main^2^") == result["closed_source"]
+    assert git(repo, "rev-parse", "main^2^^{tree}").strip() == pf["candidate_tree"]
+    git(origin, "update-ref", "-d", f"refs/heads/review/{rv.id}")
+    edit(repo, "120 burrows", "146 burrows")
+    git(repo, "commit", "-qam", "More work on main")
+    git(repo, "push", "-q", "origin", "main")
+    fresh = _clone(origin, "archive")
+    rec = json.loads(git(fresh, "show", f"main:{rv.record_rel}"))
+    evidence = rounds.closure_status(fresh, rec)
+    assert evidence["status"] == "confirmed_origin" and evidence["merge_commit"] == merged
+    assert evidence["merge_paths"] == [] and evidence["later_paths"] == ["paper.md"]
+    assert "120 burrows" in git(fresh, "show", f"{evidence['closed_source']}:paper.md")
+    assert not (fresh / ".scrivmark").exists()
+    rec["round"]["closed_source"] = rec["round"]["base"]
+    assert rounds.closure_status(fresh, rec)["status"] == "unverified"
+
+
+def test_target_moves_after_sealing_then_separate_reconciliation_preserves_receipt(repo, origin, monkeypatch):
+    rv = _rejection(repo, monkeypatch)
+    other = _clone(origin, "concurrent")
+    merge = rounds._merge_closed
+
+    def moved(*args):
+        edit(other, "# Methods", "# Revised methods")
+        git(other, "commit", "-qam", "Independent work")
+        git(other, "push", "-q", "origin", "main")
+        return merge(*args)
+
+    monkeypatch.setattr(rounds, "_merge_closed", moved)
+    with pytest.raises(ScrivError, match="moved after closure"):
+        rounds.close_round(repo)
+    monkeypatch.setattr(rounds, "_merge_closed", merge)
+    seal = gitutil.rev(repo, "HEAD")
+    receipt = rounds._transition_file(rv).read_bytes()
+    pf = rounds.preflight(repo, step="close", force=True)
+    assert not pf["ready"] and pf["closure"]["status"] == "closed_local"
+    assert pf["reconciliation"]["sealed"] == seal
+    assert pf["reconciliation"]["target"] == gitutil.rev(origin, "main")
+    assert pf["reconciliation"]["paths"] == ["paper.md"]
+    with pytest.raises(ScrivError, match="separate branch"):
+        rounds.close_round(repo, force=True, confirmation=pf["confirmation"])
+    assert rounds._transition_file(rv).read_bytes() == receipt
+    assert not gitutil.ok(origin, "show-ref", "--verify", f"refs/heads/review/{rv.id}")
+    from scrivmark import previews
+    retry = rounds.preflight(repo, step="close")
+    review_refs = git(repo, "show-ref")
+    proposed = previews.preview(review.active(repo), retry, "reconcile")
+    assert proposed["from"]["commit"] == gitutil.rev(other, "main")
+    assert git(repo, "show-ref") == review_refs
+    with pytest.raises(StaleRevision):
+        previews.prepare_reconciliation(review.active(repo), "wrong")
+    prepared = previews.prepare_reconciliation(review.active(repo), proposed["confirmation"])
+    assert not prepared["pushed"] and gitutil.rev(repo, "HEAD") == seal
+    assert rounds._transition_file(rv).read_bytes() == receipt
+    assert git(repo, "rev-parse", prepared["commit"] + "^{tree}").strip() == proposed["to"]["commit"]
+    assert previews.prepare_reconciliation(review.active(repo), proposed["confirmation"]) == prepared
+    git(other, "fetch", "-q", str(repo), prepared["branch"])
+    git(other, "merge", "--ff-only", "-q", "FETCH_HEAD")
+    git(other, "push", "-q", "origin", "main")
+    result = rounds.close_round(repo)
+    assert result["resumed"] and result["closure"]["status"] == "confirmed_origin"
+    assert result["closure"]["merge_paths"] == ["paper.md"]
+    assert result["closure"]["later_paths"] == []
+    assert result["closure"]["closed_commit"] == gitutil.rev(repo, f"review/{rv.id}") == seal
+    assert gitutil.rev(repo, "HEAD") == gitutil.rev(origin, "main")
+    assert not rounds._transition_file(rv).exists()
+
+
+def test_author_conflict_keeps_the_checkpoint_and_rechecks_after_manual_resolution(repo, monkeypatch):
+    rv = rounds.start(repo)
+    edit(repo, "proves that", "suggests that")
+    rounds.return_round(repo, push=False)
+    git(repo, "checkout", "-q", "main")
+    edit(repo, "proves that", "indicates that")
+    git(repo, "commit", "-qam", "Another author edits the sentence")
+    monkeypatch.setenv("SCRIVMARK_AS", "Author Smith")
+    rounds.open_round(repo, rv.id)
+    review.decide(review.active(repo), "c1", "accepted", "AS")
+    edit(repo, "120 burrows", "130 burrows")
+    pf = rounds.preflight(repo, step="integrate")
+    with pytest.raises(ScrivError, match="conflicts"):
+        rounds.integrate_round(repo, confirmation=pf["confirmation"])
+    assert "130 burrows" in git(repo, "show", "HEAD:paper.md")
+    assert gitutil.rev(repo, "MERGE_HEAD") == pf["target_commit"]
+    merged = git(repo, "show", "HEAD:paper.md").replace("suggests that", "indicates that")
+    (repo / "paper.md").write_text(merged)
+    git(repo, "add", "paper.md")
+    git(repo, "commit", "-qm", "Resolve in favour of the author")
+    follow = rounds.preflight(repo, step="integrate")
+    assert follow["needs_integration"]
+    done = rounds.integrate_round(repo, confirmation=follow["confirmation"])
+    assert not done["merged"] and done["invalidated"] == ["c1"]
+    assert review.active(repo).rec["changes"][0]["decision"] is None
+    assert review.active(repo).rec["changes"][0]["invalidated"][0]["was"]["decision"] == "accepted"
+    assert not rounds.preflight(repo, step="close")["needs_integration"]
+
+
+def test_close_retry_never_publishes_local_work_added_after_a_separate_merge(repo, origin, monkeypatch):
+    rv = _rejection(repo, monkeypatch)
+    original = gitutil.rev(origin, "main")
+    with monkeypatch.context() as stopped:
+        def interrupt(*args):
+            raise ScrivError("Stopped after sealing")
+        stopped.setattr(rounds, "_merge_closed", interrupt)
+        with pytest.raises(ScrivError, match="Stopped after sealing"):
+            rounds.close_round(repo)
+    branch = f"review/{rv.id}"
+    git(repo, "checkout", "-q", "main")
+    git(repo, "merge", "--no-ff", "-qm", "Manual merge", branch)
+    edit(repo, "120 burrows", "199 burrows")
+    git(repo, "commit", "-qam", "Separate unpublished work")
+    git(repo, "checkout", "-q", branch)
+    pf = rounds.preflight(repo, step="close")
+    assert not pf["ready"] and pf["reconciliation"]["paths"] == ["paper.md"]
+    with pytest.raises(ScrivError, match="publish that branch separately"):
+        rounds.close_round(repo)
+    assert gitutil.rev(origin, "main") == original
+    assert rounds.retry_step(repo, rv.id) == "close"
 
 
 def test_fetch_reports_actual_branch_and_does_not_merge_divergence(repo, origin):
@@ -401,3 +554,25 @@ def test_dismissed_answers_are_visible_at_handover(repo, origin, monkeypatch):
     rounds.open_round(author, rv.id)
     assert rounds.preflight(author, step="respond")["asks"] == pf["asks"]
     assert "Example agent" in export.markdown(review.active(author))
+
+
+def test_interrupt_between_target_merge_and_receipt_does_not_duplicate_merge(repo, origin, monkeypatch):
+    rv = _rejection(repo, monkeypatch)
+    write = rounds.atomic_write
+
+    def power_loss(path, data):
+        if path.name == "transition.json" and json.loads(data).get("merged"):
+            raise OSError("interrupted")
+        write(path, data)
+
+    with monkeypatch.context() as m:
+        m.setattr(rounds, "atomic_write", power_loss)
+        with pytest.raises(OSError, match="interrupted"):
+            rounds.close_round(repo)
+    merged = gitutil.rev(repo, "main")
+    assert gitutil.current_branch(repo) == "main" and gitutil.rev(origin, "main") != merged
+    assert rounds.retry_step(repo, rv.id) == "close"
+    pf = rounds.preflight(repo, rv.id, step="close")
+    result = rounds.close_round(repo, round_id=rv.id, confirmation=pf["confirmation"])
+    assert result["resumed"] and result["closure"]["status"] == "confirmed_origin"
+    assert gitutil.rev(repo, "HEAD") == gitutil.rev(origin, "main") == merged

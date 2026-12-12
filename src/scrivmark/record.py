@@ -35,6 +35,7 @@ SCHEMA = {
                 "returned_at": {"type": "string"},
                 "integrated": {"type": ["string", "null"]},
                 "closed": {"type": ["string", "null"]},
+                "closed_source": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
                 "status": {"enum": ["open", "returned", "responded", "closed"]},
                 "responded_at": {"type": "string"},
                 "handovers": {"type": "array", "items": {
@@ -70,6 +71,9 @@ SCHEMA = {
                     "at": {"type": ["string", "null"]},
                     "because": {"type": "string"},
                     "agent": {"type": "string"},
+                    "invalidated": {"type": "array", "items": {
+                        "type": "object", "required": ["integrated", "was"],
+                        "properties": {"integrated": {"type": "string"}, "was": {"type":"object"}}}},
                     "contested": {"type": "array", "items": {
                         "type": "object", "required": ["by", "at", "because", "was"],
                         "properties": {"by": {"type": "string"}, "at": {"type": "string"},

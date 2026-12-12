@@ -1739,7 +1739,17 @@ def apply_ask(rv: Review, qid: str, expect: str | None = None) -> dict:
 def answered_asks(rv: Review) -> list[dict]:
     """The exchanges that travel with this round, including answers from other checkouts."""
     kept = {a["id"]: a for a in rv.rec.get("asks", [])}
-    kept.update({a["id"]: a for a in read_json(_asks_path(rv), []) if a.get("answer")})
+    for a in read_json(rv.root / LOCAL / rv.id / "asks.json", []):
+        if not a.get("answer"):
+            continue
+        old = kept.get(a["id"])
+        # A clone may have answered the same Ask differently. Never erase an
+        # answer the other side already received, or duplicate it on every turn.
+        fields = ("question", "answer", "answered_by", "wording")
+        if old and any(a.get(k) != old.get(k) for k in fields):
+            key = json.dumps([a["id"], *(a.get(k) for k in fields)])
+            a = dict(a, id="q-" + hashlib.sha256(key.encode()).hexdigest()[:16], alternative_to=a["id"])
+        kept[a["id"]] = a
     return sorted(kept.values(), key=lambda a: a["at"])
 
 

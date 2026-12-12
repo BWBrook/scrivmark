@@ -123,7 +123,7 @@ def _bounded(expected: str, actual: str, original, target) -> bool:
 
 
 def _decision(c: dict) -> dict:
-    return {key: c[key] for key in ("decision", "because", "at", "by", "agent", "contested") if c.get(key)}
+    return {key: c[key] for key in ("decision", "because", "at", "by", "agent", "contested", "invalidated") if c.get(key)}
 
 
 def _decisions(rv, prior, result, old, new):

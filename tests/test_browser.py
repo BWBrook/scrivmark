@@ -412,6 +412,28 @@ def test_hub_inbox_opens_a_live_decision_and_preflight_rechecks_unrelated_files(
     expect(confirm).to_be_enabled()
 
 
+def test_moved_author_branch_requires_its_own_confirmation_and_a_fresh_close(repo, view, monkeypatch):
+    rv = rounds.start(repo)
+    rounds.return_round(repo, push=False)
+    git(repo, "checkout", "-q", "main")
+    edit(repo, "120 burrows", "132 burrows")
+    git(repo, "commit", "-qam", "Later census")
+    monkeypatch.setenv("SCRIVMARK_AS", "Author Smith")
+    rounds.open_round(repo, rv.id)
+    page = view()
+    page.locator("#roundbtn").click()
+    page.locator("#roundbody").get_by_text("Close & merge…", exact=True).click()
+    body = page.locator("#pf-body")
+    expect(body.get_by_role("button", name="Close & merge", exact=True)).to_be_disabled()
+    body.get_by_text("Bring in author changes and review…", exact=True).click()
+    expect(body).to_contain_text("Incoming from author · paper.md")
+    assert "120 burrows" in (repo / "paper.md").read_text()
+    body.get_by_role("button", name="Bring in author changes and review", exact=True).click()
+    expect(body.get_by_role("button", name="Close & merge", exact=True)).to_be_enabled(timeout=10000)
+    assert "132 burrows" in (repo / "paper.md").read_text()
+    assert review.active(repo).status == "returned"
+
+
 def test_start_of_generated_citation_cannot_be_mistaken_for_source_digits(repo, view):
     rounds.start(repo)
     edit(repo, "heat and cold", "heat and cold since 2002")

@@ -175,7 +175,7 @@ def _interval(root: Path, rid: str, start: str, end: str) -> dict:
 
 def between(root: Path, rid: str, before: dict, after: dict) -> dict:
     result = deepcopy(_interval(root.resolve(), rid, before["commit"], after["commit"]))
-    result.update({"from": before, "to": after})
+    result.update({"from": before, "to": after, "decisions": [], "threads": [], "answers": []})
     return result
 
 
@@ -229,7 +229,8 @@ def source(root: Path, result: dict, item_id: str) -> str:
 def describe(result: dict, show_all: bool = False) -> str:
     from .outcomes import foldable
     before, after = result["from"], result["to"]
-    lines = [f"{result['round']} · turn {before['turn']} → {after['turn']} · "
+    title = result.get("title") or f"turn {before['turn']} → {after['turn']}"
+    lines = [f"{result['round']} · {title} · "
              f"{before['commit'][:10]} → {after['commit'][:10]}"]
     lines.extend(f"  {issue}" for issue in result["coverage"]["issues"])
     for f in result["files"]:

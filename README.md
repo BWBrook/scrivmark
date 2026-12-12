@@ -215,7 +215,14 @@ agents and scripts). Run `scrivmark --help` for the complete list.
 
 ### Confirm exactly what you previewed
 
-Use `--dry-run --json` on `return`, `respond`, `close`, `abandon` or `import`.
+**See what they’ll receive** compares the previous handover with the exact
+proposed files. At Close, inspect the author reply and the merge into the
+author branch separately. If the author branch has moved, **Bring in author
+changes and review** checkpoints the work you selected and integrates that
+tip. Review the result before sending or closing. For a conflict at sign-off,
+send the round back for the authors to resolve.
+
+Use `--dry-run --json` on `return`, `respond`, `integrate`, `close`, `abandon` or `import`.
 Inspect the paths, destination and proposed operation. Rerun with the same
 options, replacing `--dry-run` with `--confirm TOKEN` using the preview's
 `confirmation` value. The browser does this automatically. A handover that
@@ -227,6 +234,13 @@ If publication is interrupted, reopen the round menu and retry that step
 before doing more work. If a local merge succeeded and the push failed, use
 **Finish closing** on the author branch or `scrivmark close ROUND`. A queued
 GitHub merge must reach the target branch before Scrivmark reports success.
+If the target diverged after closure, preview a separate reconciliation
+with `scrivmark reconcile ROUND --dry-run`. Confirming creates a new local
+branch for review. Merge that branch through your normal process and retry
+close. If Git reports conflicts, resolve them on a separate branch. Leave
+the sealed review intact. `scrivmark exchange ROUND --closure closed` compares
+the last return with the closed paper. Use `--closure merge` or `--closure
+later` to check subsequent differences.
 
 ### Ports, security, and IDE browser panes
 

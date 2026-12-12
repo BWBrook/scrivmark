@@ -611,8 +611,17 @@ def _routes(viewer: Viewer) -> Starlette:
         force = qp.get("force", "0") in ("1", "true", "True")
         rv = handover_review(step, qp.get("round"))
         rev = rv.rev()
-        return JSONResponse(dict(rounds.preflight(viewer.root, rv.id, statement=statement, push=push, force=force, step=step),
-                                 rev=rev, project=viewer.root.name))
+        pf = rounds.preflight(viewer.root, rv.id, statement=statement, push=push, force=force, step=step)
+        if "preview" in qp:
+            from . import exchange, previews
+
+            if not pf.get("confirmation") or qp.get("confirmation") != pf["confirmation"] or rev != pf["rev"]:
+                raise StaleRevision("The proposed files, target or options changed. Refresh the preview.")
+            data = previews.preview(rv, pf, qp["preview"])
+            if "source" in qp:
+                return JSONResponse({"diff": exchange.source(rv.root, data, qp["source"])})
+            return JSONResponse(data)
+        return JSONResponse(dict(pf, rev=rev, project=viewer.root.name))
 
     def manuscript_response(request: Request, data: dict):
         prefix = request.scope.get("root_path", "")
@@ -655,10 +664,14 @@ def _routes(viewer: Viewer) -> Starlette:
             pass
         dirty = [p for p in gitutil.dirty_paths(root) if not review.is_managed(p)]
         rows = rounds.list_rounds(root)
+        target = rounds.branch_status(root, rv.rec["round"]["author_branch"] if rv else branch)
+        tip = target["remote"] if target["state"] == "behind" else target["local"]
         return JSONResponse({
             "branch": branch,
             "branches": rounds.branches(root),
-            "branch_status": rounds.branch_status(root, rv.rec["round"]["author_branch"] if rv else branch),
+            "branch_status": target,
+            "needs_integration": bool(rv and rounds.needs_integration(rv, tip)),
+            "closure": rounds.closure_status(root, rv.rec) if rv and rv.status == "closed" else None,
             "rounds": rows,
             "retry_close": close_retry(rows) if not rv else None,
             "current": rv.rec["round"] if rv else None,
@@ -709,6 +722,24 @@ def _routes(viewer: Viewer) -> Starlette:
         if stmt is not None:
             stmt = str(stmt)
         return JSONResponse(rounds.return_round(viewer.root, push=push, statement=stmt, confirmation=confirmation(b)))
+
+    def round_reconcile(request: Request, b: dict):
+        from . import previews
+
+        rv = handover_review("close", b.get("round"))
+        if rv.rev() != b.get("rev"):
+            raise StaleRevision("Refresh the reconciliation before preparing it.")
+        return JSONResponse(previews.prepare_reconciliation(rv, confirmation(b), bool(b.get("push", True)),
+                                                            bool(b.get("force", False))))
+
+    def round_recover(request: Request, b: dict):
+        return JSONResponse(rounds.recover_round(viewer.need(), b.get("rev")))
+
+    def round_integrate(request: Request, b: dict):
+        rv = viewer.need()
+        if rv.rev() != b.get("rev"):
+            raise StaleRevision("The round changed. Review the author changes again before integrating.")
+        return JSONResponse(rounds.integrate_round(viewer.root, confirmation=confirmation(b)))
 
     def round_respond(request: Request, b: dict):
         rv = viewer.need()
@@ -790,7 +821,11 @@ def _routes(viewer: Viewer) -> Starlette:
             since = int(q["since"]) if "since" in q else None
         except ValueError:
             raise ScrivError("Handover numbers must be integers.") from None
-        result = exchange.read(rv, turn, since)
+        if "closure" in q:
+            from . import previews
+            result = previews.closure(rv, since, q["closure"])
+        else:
+            result = exchange.read(rv, turn, since)
         if "placement" in q:
             return JSONResponse(exchange.placement(rv, result, q["placement"]))
         if "source" in q:
@@ -1130,6 +1165,9 @@ def _routes(viewer: Viewer) -> Starlette:
         Route("/api/round/start", guard(round_start, True), methods=["POST"]),
         Route("/api/round/open", guard(round_open, True), methods=["POST"]),
         Route("/api/round/return", guard(round_return, True), methods=["POST"]),
+        Route("/api/round/reconcile", guard(round_reconcile, True), methods=["POST"]),
+        Route("/api/round/recover", guard(round_recover, True), methods=["POST"]),
+        Route("/api/round/integrate", guard(round_integrate, True), methods=["POST"]),
         Route("/api/round/respond", guard(round_respond, True), methods=["POST"]),
         Route("/api/round/close", guard(round_close, True), methods=["POST"]),
         Route("/api/round/abandon", guard(round_abandon, True), methods=["POST"]),

@@ -51,7 +51,10 @@ def test_reject_fails_closed_after_author_edit(repo, monkeypatch):
     assert "tests if" in (repo / "paper.md").read_text()
 
 
-def test_author_branch_moving_mid_round_is_merged(repo, monkeypatch):
+def test_author_branch_moving_mid_round_requires_explicit_integration(repo, monkeypatch):
+    from typer.testing import CliRunner
+    from scrivmark.cli import app
+
     reviewer_pass(repo)
     info = rounds.return_round(repo, push=False)
     git(repo, "checkout", "-q", "main")
@@ -59,7 +62,15 @@ def test_author_branch_moving_mid_round_is_merged(repo, monkeypatch):
     git(repo, "commit", "-qam", "author keeps writing")
     monkeypatch.setenv("SCRIVMARK_AS", "Sam Student")
     res = rounds.open_round(repo, info["round"])
-    assert res["merged"]
+    assert res["needs_integration"] and "# Methods and materials" not in (repo / "paper.md").read_text()
+    preview = CliRunner().invoke(app, ["integrate", "--dry-run", "--json"])
+    assert preview.exit_code == 0, preview.output
+    pf = json.loads(preview.output)
+    assert pf["target_paths"] == ["paper.md"] and pf["candidate_tree"] is None
+    with pytest.raises(ScrivError, match="confirm"):
+        rounds.integrate_round(repo)
+    result = CliRunner().invoke(app, ["integrate", "--confirm", pf["confirmation"], "--json"])
+    assert result.exit_code == 0 and json.loads(result.output)["merged"]
     assert "# Methods and materials" in (repo / "paper.md").read_text()
     rv = review.active(repo)
     assert [review.change_status(rv, c) for c in rv.rec["changes"]] == ["pending", "pending"]

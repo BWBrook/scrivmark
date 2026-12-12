@@ -192,6 +192,45 @@ def test_same_bytes_in_the_next_turn_cannot_take_a_reviewers_source_edit(repo, m
     assert (repo / "paper.md").read_bytes() == previous
 
 
+def test_viewer_requires_an_explicit_integration_and_rechecks_figures(repo, monkeypatch):
+    from conftest import git
+    figure = repo / "diagram.svg"
+    figure.write_text("<svg></svg>")
+    git(repo, "add", "diagram.svg")
+    git(repo, "commit", "-qm", "Draft figure")
+    rv = rounds.start(repo)
+    rounds.return_round(repo, push=False)
+    git(repo, "checkout", "-q", "main")
+    edit(repo, "120 burrows", "132 burrows")
+    git(repo, "commit", "-qam", "New census")
+    monkeypatch.setenv("SCRIVMARK_AS", "Author Smith")
+    client = _client(repo)
+    info = client.post("/api/round/open", json={"round": rv.id}).json()
+    assert info["needs_integration"] and client.get("/api/rounds").json()["needs_integration"]
+    assert "120 burrows" in (repo / "paper.md").read_text()
+    before = gitutil.rev(repo, "HEAD")
+    for step in ("respond", "close"):
+        pf = client.get(f"/api/preflight?step={step}").json()
+        assert not pf["ready"] and pf["candidate_tree"] is None
+        assert pf["blockers"][0]["kind"] == "integration"
+    preview = client.get("/api/preflight?step=integrate").json()
+    assert preview["ready"] and preview["target_paths"] == ["paper.md"]
+    figure.write_text("<svg><circle/></svg>")
+    payload = {k: preview[k] for k in ("confirmation", "rev")}
+    assert client.post("/api/round/integrate", json=payload).status_code == 409
+    assert gitutil.rev(repo, "HEAD") == before
+    preview = client.get("/api/preflight?step=integrate").json()
+    assert preview["outside"] == ["diagram.svg"]
+    payload = {k: preview[k] for k in ("confirmation", "rev")}
+    done = client.post("/api/round/integrate", json=payload)
+    assert done.status_code == 200 and done.json()["merged"]
+    assert "132 burrows" in (repo / "paper.md").read_text()
+    assert "circle" in git(repo, "show", "HEAD:diagram.svg")
+    finish = client.get("/api/preflight?step=close").json()
+    assert finish["ready"] and finish["candidate_tree"] == finish["tree"]
+    assert not client.get("/api/rounds").json()["needs_integration"]
+
+
 def test_finish_interrupted_close_from_the_author_branch_in_the_viewer(repo, monkeypatch, tmp_path):
     import pytest
     from conftest import git
