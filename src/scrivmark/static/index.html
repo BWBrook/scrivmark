@@ -46,6 +46,7 @@
 <main id="layout">
   <article id="doc"><p class="loading">Rendering the manuscript… A long one can take ten seconds or so the first time.</p></article>
   <aside id="margin"></aside>
+  <aside id="evidence" hidden aria-label="Pinned evidence"></aside>
 </main>
 <aside id="queue" hidden aria-label="Items in this round">
   <div class="qhead">
@@ -63,6 +64,7 @@
   <button data-act="suggest" hidden>Suggest wording</button>
   <button data-act="comment">Comment</button>
   <button data-act="ask" title="Queue a question for your agent">Ask agent</button>
+  <button data-act="pin">Pin beside text</button>
 </div>
 <div id="pop" hidden></div>
 <div id="outline" hidden role="region" aria-label="Sections and display filters">
@@ -147,6 +149,7 @@
   </header>
   <div class="ex-body"></div>
 </dialog>
+<script src="/static/evidence.js"></script>
 <script src="/static/exchange.js"></script>
 <script src="/static/reading.js"></script>
 <script src="/static/app.js"></script>

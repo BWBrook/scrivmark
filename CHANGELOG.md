@@ -12,6 +12,10 @@ is out, and `scrivmark --version` shows which one you have.
 
 ## Unreleased
 
+- Pin figures, tables, equations, references and passages in one margin.
+  Compare the evidence saved with each version, add selected counts and
+  return to the exact sentence on desktop or a phone.
+
 - Suggest a phrase in place with byte-preserving undo. Use the source editor
   for ambiguous or structured selections. Resume reading a moved passage or
   the last response item, keep private flags and seen marks and open a

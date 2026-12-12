@@ -19,7 +19,7 @@ const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const doc = $("#doc"), margin = $("#margin"), tool = $("#tool"), pop = $("#pop");
 const GENERATED = "span.citation, a.scrv-xref, .scrv-eqno, math, .scrv-unresolved, a.footnote-ref";
 const OPAQUE = "span.citation, a.scrv-xref, math, .scrv-unresolved, a.footnote-ref";
-const HISTORICAL = ".scrv-del, .scrv-old, .edit";
+const HISTORICAL = ".scrv-del, .scrv-old, .edit, .pin-block";
 const PLACEHOLDER = "￼";
 
 const projectBase = location.pathname.replace(/\/$/, "");
@@ -313,6 +313,7 @@ async function showOriginal() {
   S.orig = orig;
   updateCoverage(orig);
   doc.innerHTML = orig.html;
+  Evidence.decorate();
   margin.replaceChildren();
   $("#hint").hidden = true;
   $("#files").hidden = true;
@@ -360,6 +361,7 @@ function liveEditCount() {
 }
 
 function draw() {
+  Evidence.close(false);
   const st = S.st;
   syncBodyClasses();
   const hb = $("#hubbtn");
@@ -567,6 +569,7 @@ function drawOther() {
 function editable() { return canDecide(); }
 
 function decorate() {
+  Evidence.decorate();
   for (const img of $$("img", doc)) {
     img.classList.add("zoomable");
     img.title = "Click to zoom";
@@ -1529,7 +1532,7 @@ document.addEventListener("selectionchange", () => {
 });
 
 async function onSelection() {
-  if (!S.st || !S.st.round || readonly() || S.editing || !pop.hidden || tool.contains(document.activeElement)) return;
+  if (!S.st || S.editing || !pop.hidden || tool.contains(document.activeElement)) return;
   const s = currentSelection();
   if (!s) {
     tool.hidden = true;
@@ -1537,8 +1540,11 @@ async function onSelection() {
     return;
   }
   S.sel = s;
-  $("[data-act=suggest]", tool).hidden = S.st.mode !== "reviewer";
+  const discuss = S.st.round && !readonly();
+  $("[data-act=suggest]", tool).hidden = !discuss || S.st.mode !== "reviewer";
+  $("[data-act=comment]", tool).hidden = $("[data-act=ask]", tool).hidden = !discuss;
   place(tool, s.rect);
+  if (!discuss) return;
   S.selPosted = true;
   api("/api/selection", { file: s.file, lines: s.lines, text: s.text, rendered: s.rendered, before: s.before, key: s.key }).catch(() => {});
 }
@@ -1550,7 +1556,9 @@ tool.addEventListener("click", e => {
   if (!act || !S.sel) return;
   const s = S.sel;
   tool.hidden = true;
-  if (readonly() || s.key !== S.key) return;
+  if (s.key !== S.key) return;
+  if (act === "pin") return Evidence.pin(s.block, null, s);
+  if (readonly()) return;
   s.block.tabIndex = -1;
   S.popReturn = s.block;
   if (act === "suggest") { if (S.st.mode === "reviewer") suggestWording(s); return; }
@@ -2008,6 +2016,7 @@ function contestRow(it) {
 function toggleQueue(open = !Q.open) {
   Q.open = open;
   if (open && F.open) toggleOutline(false);
+  if (open) Evidence.close(false);
   $("#queue").hidden = !open;
   $("#queuebtn").setAttribute("aria-expanded", String(open));
   syncBodyClasses();
@@ -2771,6 +2780,7 @@ function drawCompare() {
     doc.prepend(plan);
   }
   margin.replaceChildren();
+  Evidence.decorate();
   closePop();
   tool.hidden = true;
   for (const img of $$("img", doc)) {
@@ -3212,8 +3222,8 @@ document.addEventListener("keydown", e => {
     focusBlock(S.sel?.block);
     return;
   }
-  if ((e.key === "Tab" || (e.shiftKey && e.key === "F10")) && !tool.contains(e.target) && !historical()
-      && S.st?.round && !readonly() && currentSelection()) {
+  if ((e.key === "Tab" || (e.shiftKey && e.key === "F10")) && !tool.contains(e.target)
+      && S.st && currentSelection()) {
     e.preventDefault();
     onSelection();
     $("button:not([hidden])", tool)?.focus();
@@ -3232,6 +3242,7 @@ document.addEventListener("keydown", e => {
     moreTools(false);
     if (F.open) toggleOutline(false);
     else if (Q.open) toggleQueue(false);
+    else if (!$("#evidence").hidden) Evidence.close();
     else if (S.compare) exitCompare();
   }
 });

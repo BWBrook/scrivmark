@@ -481,6 +481,7 @@ const Exchange = (() => {
       detail.append(el("button", {onclick:() => question(item, container)},
         S.compose["response:" + item.id] ? "Finish question" : "Ask about this"), container);
     }
+    detail.append(Evidence.exchange(item, path, data));
     if (path?.source) {
       const source = el("details", {class:"ex-source"}, el("summary", {}, "Source changes in " + path.file));
       source.ontoggle = async () => {

@@ -700,3 +700,56 @@ body.home #queuebtn, body.setup #queuebtn { display: none; }
   color: var(--accent); border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--paper));
 }
 .inbox-row > .dlg-acts { max-width: 20rem; }
+
+/* A pin occupies the margin. On small screens it becomes a bottom sheet. */
+#evidence[hidden] { display: none; }
+body.pinned #margin { display: none; }
+body.pinned #layout {
+  grid-template-columns: minmax(0, 1fr) clamp(320px, 34%, 460px);
+  max-width: min(1480px, 96vw);
+}
+#evidence {
+  position: sticky; align-self: start; top: 58px; max-height: calc(100dvh - 78px);
+  overflow: auto; min-width: 0; background: var(--paper); font-size: 14px; line-height: 1.48;
+  box-shadow: var(--shadow); border: 1px solid var(--rule); border-radius: 10px;
+}
+.ev-header, .ev-controls { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 10px 14px; flex-wrap: wrap; }
+.ev-header { position: sticky; top: 0; background: var(--paper); z-index: 1; border-bottom: 1px solid var(--rule); }
+.ev-header strong { color: var(--accent); font-size: 16px; }
+.ev-slot { padding: 14px; border-top: 1px solid var(--rule); }
+.ev-slot > button { margin-top: 10px; }
+.ev-card { overflow-wrap: anywhere; min-width: 0; font-size: 14px; }
+.ev-rev { margin-bottom: 5px; }
+.ev-card p { margin: 8px 0; }
+.ev-card pre { white-space: pre-wrap; font-size: 13px; }
+.ev-excerpt { font: 16px/1.56 Georgia, serif; white-space: pre-line; }
+.ev-card summary { cursor: pointer; font-size: 13px; color: var(--accent); margin-top: 8px; }
+.ev-img { background: #fff; padding: 0; width: 100%; cursor: zoom-in; }
+.ev-img img { width: 100%; display: block; }
+.ev-scroll { max-width: 100%; overflow: auto; }
+.ev-scroll table { border-collapse: collapse; font-size: 13px; width: 100%; font-variant-numeric: tabular-nums; }
+.ev-scroll td, .ev-scroll th { border-bottom: 1px solid var(--rule); padding: 5px; text-align: right; white-space: nowrap; }
+.ev-scroll :is(td,th):first-child { text-align: left; }
+.ev-scroll button { font: inherit; padding: 4px 8px; }
+.ev-scroll button[aria-pressed="true"] { background: var(--accent); color: var(--paper); border-color: var(--accent); }
+.ev-total, .ev-qualification { display: block; color: var(--accent); font-size: 13px; margin: 9px 0; }
+.ev-find { padding: 0 12px 12px; }
+.ev-find form { display: flex; gap: 6px; margin: 8px 0; }
+.ev-find input { flex: 1; min-width: 0; padding: 7px; color: var(--ink); background: var(--bg); border: 1px solid var(--rule); border-radius: 6px; }
+.ev-options { max-height: 36vh; overflow: auto; }
+.ev-options button { display: grid; gap: 3px; text-align: left; width: 100%; margin-top: 5px; white-space: normal; overflow-wrap: anywhere; font-size: 13px; }
+.ev-exchange { margin: 12px 0; }
+.ev-pair { background: var(--bg); border-radius: 6px; margin-top: 8px; }
+.ev-pair .ev-card { padding: 14px; border-top: 1px solid var(--rule); }
+.ev-status { display: block; padding: 10px 14px; color: var(--accent); }
+.pin-block { display: block; opacity: .65; margin-left: auto; font: 12px system-ui, sans-serif; }
+.scrv-b:hover .pin-block, .pin-block:focus-visible { opacity: 1; }
+.pin-origin { outline: 2px solid var(--accent); outline-offset: 5px; }
+#evidence :focus-visible, .ev-exchange :focus-visible, .pin-block:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (max-width: 850px) {
+  body.pinned #layout { grid-template-columns: minmax(0, 1fr); }
+  #evidence { position: fixed; top: auto; left: 5px; right: 5px; bottom: 4px; z-index: 18;
+    max-height: min(70dvh, 600px); box-shadow: 0 -4px 28px rgba(0,0,0,.23); }
+  .ev-slot { padding: 12px; }
+  .ev-header, .ev-controls { padding: 7px 12px; }
+}

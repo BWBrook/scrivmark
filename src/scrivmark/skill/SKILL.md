@@ -49,6 +49,9 @@ Rounds already returned are never affected: their record is frozen.
     `exchange --all` includes routine acceptances in the text report.
     A question is a comment or reply. Contesting reopens a decision and can
     restore rejected text. Only contest an intended decision.
+  - **Pin beside text** is for reading. A located bibliography entry is not
+    a source check. Distinguish a saved table from working data. Give the
+    reader the cells you checked and flag any unverified denominator.
   - A reader can select a phrase and use **Suggest wording** in open review.
     That is a live tracked edit. **Mark seen** and **Flag for later** stay in
     their browser. Neither is a decision, instruction or shared comment.

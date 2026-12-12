@@ -103,6 +103,13 @@ You never need to type git or CLI commands during a review:
   *No markup* and *Original*. Original uses the round's base commit. Compare
   and Original are read-only, including **Items**. Finish any source edit
   before switching. Open the linked **Reading view** for a second screen.
+- **Pin beside text.** Follow an equation, figure, table or citation in the
+  margin. Pin a sentence, then **Find evidence** by label, word or section.
+  Select individual integer cells in one column to see the sum. **Back to
+  sentence** returns to the selection. In a saved response **Check evidence**
+  compares versions by identifier. **Compare figure** checks the image even
+  if the caption stayed the same. Locating a citation verifies the local
+  bibliography entry only. No external sources are fetched.
 - **Items panel (<kbd>q</kbd>).** Filter changes, comments, agent drafts and
   questions by type or recent activity. Use <kbd>j</kbd>/<kbd>k</kbd> to move
   between unresolved items, **Show done** to revisit decisions and **Summary**

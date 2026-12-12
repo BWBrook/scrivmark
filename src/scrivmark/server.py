@@ -4,6 +4,7 @@ API that performs the same operations as the CLI."""
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from contextlib import asynccontextmanager
 import hashlib
 import json
@@ -85,6 +86,7 @@ class Viewer:
         self.clean_cache: tuple[str, dict] | None = None
         self.original_cache: tuple[str, dict] | None = None
         self.figure_generation = 0
+        self.evidence_refs = deque(maxlen=64)
         self.lock = threading.RLock()
         self.watcher: asyncio.Task | None = None
         self.listeners: set[asyncio.Queue] = set()
@@ -339,6 +341,12 @@ class Viewer:
             raise ScrivError("No review round is checked out. Run `scrivmark start` or `scrivmark open <round>`.")
         return rv
 
+    def remember_versions(self, *refs):
+        with self.lock:
+            for sha in refs:
+                if sha:
+                    self.evidence_refs.append((self.need_root(), sha))
+
     def check_render(self, body: dict) -> None:
         if body.get("key") and body["key"] != self.state()["key"]:
             raise StaleRevision("The page was out of date when you selected that; it has refreshed, please select again.")
@@ -545,6 +553,7 @@ def _routes(viewer: Viewer) -> Starlette:
         types = {
             "app.js": "text/javascript; charset=utf-8",
             "exchange.js": "text/javascript; charset=utf-8",
+            "evidence.js": "text/javascript; charset=utf-8",
             "app.css": "text/css; charset=utf-8",
             "read.js": "text/javascript; charset=utf-8",
             "reading.js": "text/javascript; charset=utf-8",
@@ -631,6 +640,7 @@ def _routes(viewer: Viewer) -> Starlette:
             if not pf.get("confirmation") or qp.get("confirmation") != pf["confirmation"] or rev != pf["rev"]:
                 raise StaleRevision("The proposed files, target or options changed. Refresh the preview.")
             data = previews.preview(rv, pf, qp["preview"])
+            viewer.remember_versions(data["from"]["commit"], data["to"]["commit"])
             if "source" in qp:
                 return JSONResponse({"diff": exchange.source(rv.root, data, qp["source"])})
             return JSONResponse(data)
@@ -650,7 +660,9 @@ def _routes(viewer: Viewer) -> Starlette:
         return manuscript_response(request, viewer.clean())
 
     def original(request: Request, b: dict):
-        return manuscript_response(request, viewer.original())
+        data = viewer.original()
+        viewer.remember_versions(data.get("base"))
+        return manuscript_response(request, data)
 
     def rounds_info(request: Request, b: dict):
         root = viewer.need_root()
@@ -839,10 +851,28 @@ def _routes(viewer: Viewer) -> Starlette:
             result = previews.closure(rv, since, q["closure"])
         else:
             result = exchange.read(rv, turn, since)
+        viewer.remember_versions(result["from"]["commit"], result["to"]["commit"])
         if "placement" in q:
             return JSONResponse(exchange.placement(rv, result, q["placement"]))
         if "source" in q:
             return JSONResponse({"diff": exchange.source(rv.root, result, q["source"])})
+        return JSONResponse(result)
+
+    def evidence_view(request: Request, b: dict):
+        from . import evidence
+
+        root, ref = viewer.need_root(), b.get("ref")
+        if ref is not None:
+            with viewer.lock:
+                if (root, ref) not in viewer.evidence_refs:
+                    raise StaleRevision("Open the comparison again to inspect that version.")
+        elif not b.get("key"):
+            raise StaleRevision("Reload the manuscript to check the selected evidence.")
+        else:
+            viewer.check_render(b)
+        result = evidence.Library(root, ref).request(b)
+        if ref is None:
+            viewer.check_render(b)
         return JSONResponse(result)
 
     def compare_view(request: Request, b: dict):
@@ -860,7 +890,9 @@ def _routes(viewer: Viewer) -> Starlette:
         target = (b.get("target") or "").strip() or compare.WORKTREE
         if not base:
             raise ScrivError("Choose a base version to compare from.")
-        return JSONResponse(compare.compare_refs(root, base, target))
+        result = compare.compare_refs(root, base, target)
+        viewer.remember_versions(result.get("base_sha"), result.get("target_sha"))
+        return JSONResponse(result)
 
     def compare_import(request: Request, b: dict):
         root = viewer.need_root()
@@ -1170,6 +1202,7 @@ def _routes(viewer: Viewer) -> Starlette:
         Route("/api/clean", guard(clean)),
         Route("/api/original", guard(original)),
         Route("/api/exchange", guard(exchange_view)),
+        Route("/api/evidence", guard(evidence_view), methods=["POST"]),
         Route("/api/projects", guard(projects_list)),
         Route("/api/projects/browse", guard(projects_browse)),
         Route("/api/projects/select", guard(projects_select, True), methods=["POST"]),

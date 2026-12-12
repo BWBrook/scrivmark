@@ -57,6 +57,15 @@ temporary directories. They resolve local figures against the selected tree
 and disclose missing inputs. Offline import uses the same plan for preview
 and execution. With a known starting revision it uses a three-way text merge.
 
+Evidence uses the selected version's manifest, guarded source blocks and
+individual bibliography entries. The viewer accepts only versions already
+opened in this project and indexes only their declared inputs. An image is
+read on demand from its block, with a separate Git identity for the asset.
+A citation locates an entry without fetching the cited work. A missing
+dependency, a duplicate label or a complex table leaves a visible limitation.
+Source excerpts are bounded. Arithmetic accepts only explicit selections in
+one complete column of bare integers. The result is separate from the table.
+
 ## Implementation status (16 November 2026, version 0.12)
 
 Built: the round lifecycle over plain git, with pull requests through `gh`;
