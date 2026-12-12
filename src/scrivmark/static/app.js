@@ -185,6 +185,7 @@ async function load(force = false) {
     if (preflightbox.open) preflightbox.close();
     if (comparebox.open) comparebox.close();
   }
+  if (S.st && S.key !== st.key) Exchange.close();
   S.st = st; S.key = st.key;
   if (fresh) restoreWork();
   draw();
@@ -498,6 +499,7 @@ function drawCounts() {
         el("button", { class: "primary", onclick: () => openPreflight("close") }, "Close & merge…"),
         el("button", { onclick: () => openPreflight("return") }, "Send back to authors…"))));
   }
+  if (st.mode === "signoff") $(".hint-acts", rows[0]).prepend(Exchange.button(st));
   hint.replaceChildren(...rows);
   hint.hidden = !rows.length;
 }
@@ -1559,7 +1561,7 @@ function drawQueue() {
     return;
   }
   const p = pending().length, acc = acceptedLive().length;
-  const bulkBtns = [];
+  const bulkBtns = st.round?.returned ? [Exchange.button(st)] : [];
   if (canDecide() && p) {
     bulkBtns.push(
       el("button", { class: "primary", onclick: ev => decideAll("accept", p, st.rev, ev.currentTarget) }, `${st.mode === "reviewer" ? "Keep" : "Accept"} all ${p}`),
@@ -1608,7 +1610,7 @@ function drawQueue() {
         : null,
       it.contest ? contestRow(it) : null));
   }
-  $("#qlist").replaceChildren(...(rows.length ? rows : [el("li", { class: "muted small" }, "Nothing here.")]));
+  $("#qlist").replaceChildren(...(rows.length ? rows : [el("li", { class: "muted small" }, st.round?.returned ? "No matching decisions or comments. Open the handover above for source changes." : "Nothing here.")]));
 }
 
 function contestRow(it) {
@@ -1983,10 +1985,17 @@ async function openPreflight(step, cachedInfo = null, retryRound = null) {
     if (pf.transition !== step) { body.replaceChildren(el("p", { class: "dlg-warn" }, "This action is no longer available. Reopen the round.")); return; }
     const nodes = [el("section", { class: "dlg-sec" },
       el("h3", {}, `${pf.project} · ${S.st.branch} → ${pf.destination || pf.target_branch}`),
-      el("div", { class: "muted small" }, `${pf.paths.length} changed paths · ${hasRemote && state.push ? "publish to origin" : "local only"}`),
+      el("div", { class: "muted small" }, `${pf.paths.length} paths in this step (including history) · ${hasRemote && state.push ? "publish to origin" : "local only"}`),
       ...pf.paths.map(path => el("div", { class: pf.outside.includes(path) ? "file-warning" : "" },
         path, pf.outside.includes(path) ? " · outside manuscript" : "")),
       ...(pf.target_paths || []).map(path => el("div", {}, "Incoming from author · " + path)))];
+    if (step === "close" && S.st.mode === "signoff") {
+      const received = el("div", {class:"ex-tools"}, Exchange.button(S.st));
+      nodes[0].append(received);
+      api("/api/exchange?round=" + encodeURIComponent(S.st.round.id)).then(d => {
+        received.append("In the reply · " + Exchange.summary(d));
+      }).catch(e => received.append(e.message));
+    }
     if (pf.asks?.length) nodes.push(el("details", { class: "dlg-sec" },
       el("summary", {}, `${pf.asks.length} answered questions will be shared, including dismissed cards`),
       ...pf.asks.map(a => el("div", {}, el("b", {}, a.question),
@@ -2338,7 +2347,7 @@ function drawCompare() {
   const targetLabel = res.target_label || (res.files || []).join(", ");
   const summary = n
     ? `${n} change${n === 1 ? "" : "s"} in ${(res.files_changed || []).join(", ")}`
-    : "No differences found";
+    : S.compare.back ? "No rendered changes. See the handover for all paths." : "No differences found";
   const bar = $("#comparebar");
   bar.replaceChildren(
     el("div", { class: "cmp-info" },
@@ -2352,16 +2361,21 @@ function drawCompare() {
             S.compare.offlinePayload.into_current ? "Import into current round" : "Import as tracked changes")
         : null,
       el("button", { onclick: () => openCompareBox(S.compare.kind) }, "Change…"),
-      el("button", { onclick: () => exitCompare() }, "Exit compare")));
+      el("button", { onclick: () => exitCompare() }, S.compare.back ? "Back to handover" : "Exit compare")));
   bar.hidden = false;
   if (F.open) buildOutline();
 }
 
 function exitCompare() {
   if (!S.compare) return;
+  const back = S.compare.back;
   S.compare = null;
   $("#comparebar").hidden = true;
   draw();
+  if (back && back.key === S.key) {
+    restoreScroll(back.keep);
+    Exchange.open(S.st, back.turn, back.since, back.index);
+  }
 }
 
 // ------------------------------------------------------------------ multi-manuscript hub
@@ -2735,7 +2749,7 @@ link.onmessage = e => {
 
 document.addEventListener("keydown", e => {
   if (e.target.closest("textarea, input, select") || e.metaKey || e.ctrlKey || e.altKey) return;
-  if (roundbox.open || preflightbox.open || comparebox.open || hubbox.open || browsebox.open || $("#helpbox").open || zoombox.open) return;
+  if ($("dialog[open]")) return;
   if (e.key === "m" && S.st && S.st.hub) { openHubBox(); return; }
   if (S.st && (S.st.mode === "home" || S.st.mode === "setup")) return;
   if (e.key === "j") step(1);

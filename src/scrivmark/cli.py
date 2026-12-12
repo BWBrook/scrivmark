@@ -417,6 +417,20 @@ def news(as_json: Json = False):
     _emit(n, as_json, "\n".join(lines))
 
 
+@app.command("exchange")
+def exchange_(
+    round_id: Annotated[Optional[str], typer.Argument(help="Round to inspect (default: current round).")] = None,
+    turn: Annotated[Optional[int], typer.Option(help="Handover number, starting at 1. Default: latest.")] = None,
+    since: Annotated[Optional[int], typer.Option(help="Compare from this handover, or 0 for base.")] = None,
+    as_json: Json = False,
+):
+    """Inspect actual changes between saved handovers, independent of local edits."""
+    from . import exchange
+
+    result = exchange.read(review.active(_root(), round_id), turn, since)
+    _emit(result, as_json, exchange.describe(result))
+
+
 @app.command("open")
 def open_(round_id: Annotated[str, typer.Argument(help="Round id, e.g. 2026-11-03-bwb.")],
           as_: Annotated[Optional[str], typer.Option("--as", help="Your name, if not your usual identity.")] = None,

@@ -107,6 +107,11 @@ You never need to type git or CLI commands during a review:
   independent edits and stops on conflicts. Without that revision, the upload
   replaces each selected file. Importing into an open round backs up replaced
   files under `.scrivmark/<round>/before-import/`.
+- **Since you returned it.** Open the latest response at sign-off, or use
+  **Items** to compare any two handovers. Read the changed passages, inspect
+  the source or jump into the whole paper and back. This view uses the saved
+  versions even if someone has since edited the local files. The CLI equivalent
+  is `scrivmark exchange --json`.
 - **Recover unsent work.** The browser saves unsent comments, replies and
   source edits by project and round when local storage is available. A stale
   source edit can be copied for recovery. Live updates follow edits made by an

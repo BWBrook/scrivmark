@@ -38,6 +38,11 @@ Rounds already returned are never affected: their record is frozen.
     and a stable `key`. The display IDs (`e1` etc.) can move. A kept edit
     still goes to the author. The author uses `accept` and `reject` on frozen
     `c1` etc. after return. Use `--expect` with the revision inspected.
+  - Read `scrivmark exchange --json` for actual source changes in the last
+    handover, including edits outside comments and decisions. Use `--turn N`
+    to select an earlier handover or `--since N` to change its starting point
+    (0 is base). Inspect `coverage.issues` and all paths. Exchange item IDs are
+    read-only. Use `news` for activity and `changes` for live decisions.
   - Preview `return`, `respond`, `close` and `abandon` with `--dry-run --json`.
     Check `paths`, `outside`, `history_only`, `target_paths`, `destination`,
     `publication` and `asks` where present. Check the manuscript and Git diff

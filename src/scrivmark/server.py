@@ -532,6 +532,7 @@ def _routes(viewer: Viewer) -> Starlette:
         name = request.path_params["name"]
         types = {
             "app.js": "text/javascript; charset=utf-8",
+            "exchange.js": "text/javascript; charset=utf-8",
             "app.css": "text/css; charset=utf-8",
             "read.js": "text/javascript; charset=utf-8",
             "icon.svg": "image/svg+xml",
@@ -776,6 +777,23 @@ def _routes(viewer: Viewer) -> Starlette:
 
     def refs_info(request: Request, b: dict):
         return JSONResponse(compare.list_refs(viewer.need_root()))
+
+    def exchange_view(request: Request, b: dict):
+        from . import exchange
+
+        q = request.query_params
+        rv = viewer.need()
+        if q.get("round", rv.id) != rv.id:
+            raise StaleRevision("The active round changed. Refresh the page.")
+        try:
+            turn = int(q["turn"]) if "turn" in q else None
+            since = int(q["since"]) if "since" in q else None
+        except ValueError:
+            raise ScrivError("Handover numbers must be integers.") from None
+        result = exchange.read(rv, turn, since)
+        if "source" in q:
+            return JSONResponse({"diff": exchange.source(rv.root, result, q["source"])})
+        return JSONResponse(result)
 
     def compare_view(request: Request, b: dict):
         root = viewer.need_root()
@@ -1080,6 +1098,7 @@ def _routes(viewer: Viewer) -> Starlette:
         Route("/api/state", guard(state)),
         Route("/api/clean", guard(clean)),
         Route("/api/original", guard(original)),
+        Route("/api/exchange", guard(exchange_view)),
         Route("/api/projects", guard(projects_list)),
         Route("/api/projects/browse", guard(projects_browse)),
         Route("/api/projects/select", guard(projects_select, True), methods=["POST"]),

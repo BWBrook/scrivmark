@@ -1,0 +1,223 @@
+"""Read-only comparisons between two handovers, independent of the checkout."""
+import hashlib
+import json
+import re
+import subprocess
+from copy import deepcopy
+from functools import lru_cache
+from pathlib import Path
+
+from . import compare, config, gitutil, render, review, snapshots
+from .errors import ScrivError, StaleRevision
+from .textdiff import MEASUREMENT
+
+MAX_TEXT = 2_000_000
+OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def digest(*parts) -> str:
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:24]
+
+
+def endpoint(rec: dict, turn: int) -> dict:
+    hs = review.handovers(rec)
+    if turn < 0 or turn > len(hs):
+        raise ScrivError(f"No handover {turn}. This round has {len(hs)}.")
+    rnd = rec["round"]
+    if turn == 0:
+        return {"turn": 0, "commit": rnd["base"]}
+    h = hs[turn - 1]
+    if h["to"] != ("author" if turn % 2 else "reviewer"):
+        raise ScrivError(f"Unexpected recipient at handover {turn}. Check the round history.")
+    sha = rnd.get("returned") if turn == 1 else h.get("commit")
+    return {"turn": turn, "commit": sha, "recipient": h["to"], "at": h["at"]}
+
+
+def _raw(root: Path, *args: str) -> bytes:
+    proc = subprocess.run(["git", "--no-replace-objects", *args], cwd=root, capture_output=True)
+    if proc.returncode:
+        raise ScrivError("Git could not read the selected history. Fetch the missing objects and try again.")
+    return proc.stdout
+
+
+def inventory(root: Path, start: str, end: str) -> list[dict]:
+    if not all(OID.fullmatch(sha or "") for sha in (start, end)):
+        raise ScrivError("This comparison needs two saved Git objects.")
+    fields = iter(_raw(root, "diff-tree", "--no-commit-id", "--no-abbrev", "-r", "--raw", "-z",
+                       "--no-renames", "--ignore-submodules=none", start, end, "--").split(b"\0"))
+    paths = []
+    for entry in fields:
+        if entry:
+            old_mode, mode, old, new, status = entry[1:].decode("ascii").split()
+            raw = next(fields)
+            name = raw.decode("utf-8", "backslashreplace")
+            item = dict(file=name, status=status, old_mode=old_mode, mode=mode,
+                        before_id=None if not int(old, 16) else old, after_id=None if not int(new, 16) else new)
+            if raw != name.encode():
+                item.update(issue="Non-UTF-8 path. Inspect the file in Git.", raw_path=raw.hex())
+            paths.append(item)
+    return paths
+
+
+def _text(root: Path, ref: str, rel: str) -> str:
+    meta = _raw(root, "--literal-pathspecs", "ls-tree", "-lz", ref, "--", rel)
+    if not meta:
+        raise ScrivError(f"Missing {rel} at {ref[:10]}.")
+    mode, kind, blob, size = meta.split(b"\t", 1)[0].split()
+    if kind != b"blob" or not mode.startswith(b"100"):
+        raise ScrivError(f"{rel} is not a regular file.")
+    if int(size) > MAX_TEXT:
+        raise ScrivError(f"{rel} exceeds the {MAX_TEXT:,} byte text preview limit.")
+    data = _raw(root, "cat-file", "blob", blob.decode())
+    try:
+        if not gitutil.is_binary(data):
+            return data.decode("utf-8")
+    except UnicodeError:
+        pass
+    raise ScrivError(f"{rel} contains binary or non-UTF-8 data. Inspect it in Git.")
+
+
+def manifest(root: Path, ref: str) -> config.Manuscript:
+    ms = config.load_text(root, _text(root, ref, config.CONFIG))
+    return render.dependencies(ms, _text(root, ref, ms.files[0]))
+
+
+def _context(text: str, start: int, end: int) -> dict:
+    boundary = text.rfind("\n\n", 0, start)
+    left = max(boundary + 2 if boundary >= 0 else 0, start - 240)
+    right = text.find("\n\n", end)
+    return {"prefix": text[left:start], "suffix": text[end:min(right if right >= 0 else len(text), end + 240)]}
+
+
+def _passages(ms: config.Manuscript, path: str, old: str, new: str) -> tuple[list[dict], bool]:
+    a, b = (s.replace("\r\n", "\n").replace("\r", "\n") for s in (old, new))
+    _, changes = compare._diff_summary(ms, {path: a}, {path: b})
+    items, edits = [], []
+    for c in changes:
+        if "old_range" not in c:
+            continue
+        u, v = c["old_range"]
+        i, j = c["new_range"]
+        kind = c["type"]
+        if kind == "move":
+            edits.extend([(u, v, b[slice(*c["departed"])]), (*c["arrived"], b[i:j])])
+        else:
+            edits.append((u, v, b[i:j]))
+        if kind == "text" and any(MEASUREMENT.fullmatch(s.strip()) for s in (a[u:v], b[i:j])):
+            kind = "number"
+        items.append({"file": path, "kind": kind, "line": c["line"], "old_line": a.count("\n", 0, u) + 1,
+                      "old_range": [u, v], "new_range": [i, j], "before": a[u:v], "after": b[i:j],
+                      **_context(b, i, j), **({"departed": c["departed"], "arrived": c["arrived"]}
+                                             if "departed" in c else {})})
+    parts, pos = [], 0
+    for u, v, replacement in sorted(edits, key=lambda x: x[:2]):
+        parts.extend([a[pos:u], replacement])
+        pos = v
+    parts.append(a[pos:])
+    return items, "".join(parts) == b and old.count("\r") == new.count("\r")
+
+
+@lru_cache(maxsize=12)
+def _interval(root: Path, rid: str, start: str, end: str) -> dict:
+    paths, items, issues, metadata = inventory(root, start, end), [], [], []
+    versions = []
+    for ref in (start, end):
+        try:
+            versions.append(manifest(root, ref))
+        except (ScrivError, ValueError, OSError) as e:
+            issues.append(f"{ref[:10]} · {e}")
+    order = list(dict.fromkeys(p for ms in reversed(versions) for p in ms.files))
+    sources = {rel for ms in versions for rel in [*ms.sources, ms.csl]}
+    rank = {path: i for i, path in enumerate(order)}
+    paths.sort(key=lambda p: rank.get(p["file"], len(order)))
+    files = []
+    for row in paths:
+        rel = row["file"]
+        if rel == f"reviews/{rid}.json":
+            metadata.append(row)
+            continue
+        files.append(row)
+        row["kind"] = ("manuscript" if rel in rank else "configuration" if rel == config.CONFIG else
+                       "dependency" if rel in sources else "image" if Path(rel).suffix.lower() in snapshots.IMAGE_TYPES
+                       else "other")
+        readable = row["kind"] in ("manuscript", "configuration", "dependency")
+        if {row["mode"], row["old_mode"]} - {"000000", "100644", "100755"}:
+            row["issue"] = "Special file or symbolic link. Only the Git identity is shown."
+        if readable and "issue" not in row:
+            try:
+                old = _text(root, start, rel) if row["before_id"] else ""
+                new = _text(root, end, rel) if row["after_id"] else ""
+                row["source"] = True
+                if rel in rank and row["status"] == "M" and old != new:
+                    ms = next(ms for ms in reversed(versions) if rel in ms.files)
+                    units, complete = _passages(ms, rel, old, new)
+                    items.extend(units)
+                    if complete and units and row["old_mode"] == row["mode"]:
+                        continue
+                    row["extra"] = "Additional source formatting, structure or mode change"
+            except (ScrivError, RuntimeError, ValueError, OSError) as e:
+                row["issue"] = str(e)
+        if "issue" in row:
+            issues.append(row["issue"])
+        items.append(dict(file=rel, kind="file", line=1, before="", after=""))
+    key = digest(str(root), rid, start, end)
+    for entry in items:
+        entry.update(id="x-" + digest(key, entry), decisions=[], threads=[])
+    n = sum(f["kind"] == "manuscript" for f in files)
+    return {"round": rid, "key": key, "files": files, "metadata": metadata, "items": items,
+            "counts": {"manuscript_files": n, "other_files": len(files) - n,
+                       "passages": sum(x["kind"] != "file" for x in items)},
+            "coverage": {"paths": "complete", "render": "source_only", "issues": issues}}
+
+
+def between(root: Path, rid: str, before: dict, after: dict) -> dict:
+    result = deepcopy(_interval(root.resolve(), rid, before["commit"], after["commit"]))
+    result.update({"from": before, "to": after})
+    return result
+
+
+def read(rv: review.Review, turn: int | None = None, since: int | None = None) -> dict:
+    total = len(review.handovers(rv.rec))
+    if not total:
+        raise ScrivError("This round has not changed hands yet.")
+    turn = total if turn is None else turn
+    start = turn - 1 if since is None else since
+    if not 0 <= start < turn <= total:
+        raise ScrivError(f"Choose two ordered versions between the base (0) and handover {total}.")
+    before, after = endpoint(rv.rec, start), endpoint(rv.rec, turn)
+    for point in (before, after):
+        sha = point["commit"]
+        if not OID.fullmatch(sha or "") or not gitutil.ok(rv.root, "cat-file", "-e", f"{sha}^{{commit}}"):
+            raise ScrivError(f"Missing content for turn {point['turn']}. Fetch the round history and try again.")
+    if not gitutil.ok(rv.root, "merge-base", "--is-ancestor", before["commit"], after["commit"]):
+        raise ScrivError("These handovers do not share an ordered history. Fetch the full review history.")
+    result = between(rv.root, rv.id, before, after)
+    result["turns"] = total
+    return result
+
+
+def source(root: Path, result: dict, item_id: str) -> str:
+    item = next((x for x in result["items"] if x["id"] == item_id), None)
+    if not item:
+        raise StaleRevision("That comparison changed. Open the response again.")
+    path = item["file"]
+    if not any(f["file"] == path and f.get("source") for f in result["files"]):
+        raise ScrivError("Source is unavailable for this file.")
+    data = _raw(root, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+                result["from"]["commit"], result["to"]["commit"], "--", path)
+    return data.decode("utf-8", errors="replace").replace("\r", "␍")
+
+
+def describe(result: dict) -> str:
+    before, after = result["from"], result["to"]
+    lines = [f"{result['round']} · turn {before['turn']} → {after['turn']} · "
+             f"{before['commit'][:10]} → {after['commit'][:10]}"]
+    lines.extend(f"  {issue}" for issue in result["coverage"]["issues"])
+    for f in result["files"]:
+        lines.append(f"  {f['status']} {f['file']} ({f['kind']})")
+    for x in result["items"]:
+        if x["kind"] != "file":
+            lines.append(f"  {x['id']} {x['file']}:{x['line']}  {x['before']} → {x['after']}")
+    if not result["files"]:
+        lines.append("  No source or other file changes in this exchange.")
+    return "\n".join(lines)

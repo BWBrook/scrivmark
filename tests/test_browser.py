@@ -395,3 +395,32 @@ def test_start_of_generated_citation_cannot_be_mistaken_for_source_digits(repo, 
     question, = review.asks(review.active(repo))
     assert question["anchor"]["selection"]["rendered"] == "2002"
     assert not question["anchor"]["selection"]["replaceable"]
+
+
+def test_exchange_reveals_unmentioned_number_without_local_edits(repo, view, monkeypatch):
+    from test_exchange import number_only
+
+    number_only(repo, monkeypatch)
+    page = view()
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.locator("#hint .ex-open").click()
+    box = page.locator("#exchangebox")
+    expect(box.locator("del")).to_have_text("120")
+    expect(box.locator("ins")).to_have_text("132")
+    box.get_by_text("Show clean text").click()
+    expect(box.locator(".ex-passage")).not_to_contain_text("120")
+    box.locator("summary").click()
+    expect(box.locator("pre")).to_contain_text("+We visited 132")
+    box.get_by_text("Whole paper").click()
+    expect(page.locator("#doc .scrv-ins").filter(has_text="132")).to_be_visible()
+    page.get_by_text("Back to handover").click()
+    expect(box.locator("ins")).to_have_text("132")
+    page.keyboard.press("Escape")
+    expect(box).to_be_hidden()
+    page.click("#queuebtn")
+    page.locator("#qbulk .ex-open").click()
+    box.get_by_label("Compare to handover").select_option("1")
+    expect(box).to_contain_text("No manuscript or other file changes")
+    box.get_by_text("Back to review").click()
+    assert not errors and not git(repo, "status", "--porcelain")

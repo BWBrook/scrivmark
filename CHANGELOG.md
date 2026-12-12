@@ -12,6 +12,10 @@ is out, and `scrivmark --version` shows which one you have.
 
 ## Unreleased
 
+- See changes between handovers directly from sign-off or Items. Compare
+  returned and received wording, including changes with no associated decision
+  or comment. Use `exchange --json` from the CLI.
+
 - Open different papers in different Hub tabs. Each paper has a separate
   address, local drafts and reading view. The inbox shows the current turn,
   recent activity and a link to the next item. The narrow toolbar keeps the

@@ -123,10 +123,12 @@ def _diff_summary(ms: config.Manuscript, old_map: dict[str, str | None],
             item = {
                 "id": f"cmp{idx}", "type": u.type, "file": rel,
                 "line": new_s.count("\n", 0, u.new[0]) + 1,
-                "base": u.old_text, "new": u.new_text,
+                "base": u.old_text, "new": u.new_text, "old_range": list(u.old), "new_range": list(u.new),
             }
             if u.type == "move":
                 item["from_line"] = new_s.count("\n", 0, u.left.new[0]) + 1
+                item["departed"] = list(u.left.new)
+                item["arrived"] = list(u.arrived.old)
             changes.append(item)
     return changed_files, changes
 
