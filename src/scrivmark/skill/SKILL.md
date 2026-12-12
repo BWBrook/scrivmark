@@ -43,6 +43,12 @@ Rounds already returned are never affected: their record is frozen.
     to select an earlier handover or `--since N` to change its starting point
     (0 is base). Inspect `coverage.issues` and all paths. Exchange item IDs are
     read-only. Use `news` for activity and `changes` for live decisions.
+    Check `coverage.decisions` before associating a suggestion with an outcome.
+    When paired, contrast `decision` with `outcome` and `received`. A recorded
+    acceptance may have been rewritten. Inspect unplaced items separately.
+    `exchange --all` includes routine acceptances in the text report.
+    A question is a comment or reply. Contesting reopens a decision and can
+    restore rejected text. Only contest an intended decision.
   - Preview `return`, `respond`, `close` and `abandon` with `--dry-run --json`.
     Check `paths`, `outside`, `history_only`, `target_paths`, `destination`,
     `publication` and `asks` where present. Check the manuscript and Git diff

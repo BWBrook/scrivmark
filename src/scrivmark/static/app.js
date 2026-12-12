@@ -115,7 +115,7 @@ function saveWork(now = false, ...keys) {
     }
     touched.clear();
     const live = new Set([...S.st.threads, ...S.st.drafts, ...S.st.asks].map(x => x.id));
-    for (const id of Object.keys(data.compose)) if (!live.has(id.split(":")[1])) delete data.compose[id];
+    for (const id of Object.keys(data.compose)) if (!id.startsWith("response:") && !live.has(id.split(":")[1])) delete data.compose[id];
     try {
       if (!Object.keys(data.compose).length && !data.popDraft && !Object.keys(data.edits).length) localStorage.removeItem(k);
       else localStorage.setItem(k, JSON.stringify(data));
@@ -1630,7 +1630,11 @@ function contestRow(it) {
   };
   why.addEventListener("keydown", e => { if (e.key === "Enter") send(); if (e.key === "Escape") { e.stopPropagation(); Q.contest = null; drawQueue(); } });
   setTimeout(() => why.focus(), 0);
-  return el("div", { class: "qextra contesting" }, why, el("div", { class: "acts" },
+  const effect = it.change.state === "rejected"
+    ? "This restores the proposed " + (it.change.type === "file" ? "file" : "text “" + short(it.change.reviewer,160) + "”") +
+      " and makes the decision pending. To ask without restoring it, leave a comment."
+    : "The decision becomes pending. The text stays as it is.";
+  return el("div", { class: "qextra contesting" }, el("p", {class:"small"}, effect), why, el("div", { class: "acts" },
     el("button", { class: "primary small", onclick: send }, "Send back"),
     el("button", { class: "small", onclick: () => { Q.contest = null; drawQueue(); } }, "Cancel")));
 }

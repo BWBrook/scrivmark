@@ -791,6 +791,8 @@ def _routes(viewer: Viewer) -> Starlette:
         except ValueError:
             raise ScrivError("Handover numbers must be integers.") from None
         result = exchange.read(rv, turn, since)
+        if "placement" in q:
+            return JSONResponse(exchange.placement(rv, result, q["placement"]))
         if "source" in q:
             return JSONResponse({"diff": exchange.source(rv.root, result, q["source"])})
         return JSONResponse(result)
@@ -950,6 +952,9 @@ def _routes(viewer: Viewer) -> Starlette:
 
     def comment(request: Request, b: dict):
         rv = viewer.need()
+        if "exchange" in b:
+            from . import exchange
+            return JSONResponse(exchange.comment(rv, b["exchange"], b.get("body", ""), b["rev"]))
         viewer.check_render(b)
         anchor = viewer.anchor_from(rv, b)
         t = review.comment(rv, anchor, b["body"], review.who(rv), b.get("rev"))

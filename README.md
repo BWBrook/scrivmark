@@ -111,7 +111,11 @@ You never need to type git or CLI commands during a review:
   **Items** to compare any two handovers. Read the changed passages, inspect
   the source or jump into the whole paper and back. This view uses the saved
   versions even if someone has since edited the local files. The CLI equivalent
-  is `scrivmark exchange --json`.
+  is `scrivmark exchange --json`. Open **All changes** for every proposal and
+  discussion. A recorded acceptance can coexist with a later rewrite. Compare
+  **Original**, **Proposed** and **Received** to see which words survived.
+  **Ask about this** checks the current passage and adds a comment. **Contest
+  decision** makes the choice pending again and restores a rejected proposal.
 - **Recover unsent work.** The browser saves unsent comments, replies and
   source edits by project and round when local storage is available. A stale
   source edit can be copied for recovery. Live updates follow edits made by an

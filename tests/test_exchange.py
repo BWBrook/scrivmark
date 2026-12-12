@@ -71,6 +71,11 @@ def test_same_decisions_can_leave_different_words(repo, monkeypatch, rewrite):
     assert contents(repo, received) == expected
     assert changed(repo, sent, received) == ({"paper.md"} if rewrite else set())
     d = cli("exchange")
+    assert d["coverage"]["decisions"] == "paired"
+    assert d["counts"]["reasons"] == 2 and d["counts"]["messages"] == 1
+    assert d["counts"]["accepted_as_written"] == 2 - rewrite
+    assert d["threads"][0]["messages"][-1]["new"] and not d["threads"][0]["messages"][0]["new"]
+    assert d["threads"][0]["received"] == ("132 burrows" if rewrite else "120 burrows")
     assert [(x["before"], x["after"]) for x in d["items"]] == (
         [("suggests", "demonstrates"), ("120", "132")] if rewrite else [])
 
@@ -98,7 +103,10 @@ def test_response_without_review_events_and_following_reply(repo, monkeypatch):
     assert not changed(repo, again, second)
     assert changed(repo, sent, second) == {"paper.md"}
     assert contents(repo, second) == contents(repo, first)
-    assert cli("exchange")["items"] == []
+    latest = cli("exchange")
+    assert latest["items"] == []
+    assert latest["threads"][0]["messages"][-1]["body"] == "120 after exclusions."
+    assert latest["counts"]["discussions"] == 1 and latest["counts"]["messages"] == 1
     assert cli("exchange", "--since", "1")["items"][0]["after"] == "132"
     original = cli("exchange", "--turn", "2")
     assert original["from"]["commit"] == sent and original["to"]["commit"] == first
@@ -132,7 +140,12 @@ def test_150_decisions_and_two_changed_passages(repo, monkeypatch):
     assert contents(repo, sent) == survey(1).encode() and contents(repo, received) == survey(2).encode()
     lines = git(repo, "diff", "-U0", sent, received, "--", "paper.md").splitlines()
     assert [line.split()[2] for line in lines if line.startswith("+At site")] == ["012", "222"]
-    assert [item["line"] for item in cli("exchange")["items"]] == [23, 443]
+    d = cli("exchange")
+    assert [item["line"] for item in d["items"]] == [23, 443]
+    assert d["counts"]["accepted_as_written"] == 148
+    assert [c["received"] for c in d["decisions"] if c["outcome"] == "different"] == ["demonstrate", "132"]
+    assert [x["decisions"] for x in d["items"]] == [["c6"], ["c111"]]
+    assert len(d["decisions"]) == 150
 
 
 def test_saved_exchange_is_independent_of_local_edits(repo, monkeypatch):
@@ -186,3 +199,104 @@ def test_missing_turn_is_explicit(repo, monkeypatch):
     rv.rec["round"]["handovers"][-1].pop("commit")
     with pytest.raises(ScrivError, match="Missing content"):
         exchange.read(rv)
+
+
+def test_rejection_is_a_single_restoration_and_contest_keeps_its_reason(repo, monkeypatch):
+    rid = cli("start")["id"]
+    edit(repo, "proves that", "suggests that")
+    hand_back(monkeypatch, rid)
+    cli("reject", "c1", "--because", "Use the stronger verb.")
+    respond(monkeypatch)
+    d = cli("exchange")
+    item, = d["items"]
+    assert item["decisions"] == ["c1"] and item["restoration"]
+    assert d["decisions"][0]["received"] == "proves"
+    assert d["decisions"][0]["because"] == "Use the stronger verb."
+    cli("contest", "c1", "--because", "This is observational.")
+    hand_back(monkeypatch, rid)
+    assert cli("exchange", "--turn", "2")["decisions"] == d["decisions"]
+    later = cli("exchange")
+    assert later["decisions"][0]["decision"] == "pending"
+    assert later["decisions"][0]["contested"][0]["was"]["decision"] == "rejected"
+    assert later["items"][0]["after"] == "suggests"
+    assert "This is observational." in exchange.describe(later)
+
+
+def test_move_reversal_accounts_for_both_sites(repo, monkeypatch):
+    from test_moves import doc, returned
+    rv = returned(repo, monkeypatch, doc(0, 1, 2, 3, 4), doc(0, 3, 1, 2, 4))
+    review.decide(rv, "c1", "rejected", "SS")
+    respond(monkeypatch)
+    d = cli("exchange")
+    assert len(d["items"]) == 1
+    assert d["items"][0]["kind"] == "move"
+    assert d["items"][0]["decisions"] == ["c1"] and d["items"][0]["restoration"]
+    assert d["decisions"][0]["received"] == d["decisions"][0]["original"]
+
+
+def test_duplicate_site_not_creditable_when_one_copy_is_changed(repo, monkeypatch):
+    paper = repo / "paper.md"
+    para = survey(0).split("\n\n")[0]
+    paper.write_text(para + "\n\n" + para + "\n")
+    git(repo, "commit", "-qam", "Two copies")
+    rid = cli("start")["id"]
+    paper.write_text(paper.read_text().replace("indicate", "suggest"))
+    hand_back(monkeypatch, rid)
+    cli("accept", "--all")
+    edit(repo, "suggest", "demonstrate")
+    respond(monkeypatch)
+    d = cli("exchange")
+    assert len(d["items"]) == 1 and "demonstrate" in d["items"][0]["after"]
+    assert d["items"][0]["kind"] != "move"
+    assert d["items"][0]["decisions"] == []
+    assert d["counts"]["accepted_as_written"] == 0
+    assert {c["outcome"] for c in d["decisions"]} <= {"ambiguous", "gone"}
+
+
+def test_recognised_text_never_absorbs_adjacent_source_changes(repo, monkeypatch):
+    rid = cli("start")["id"]
+    edit(repo, "120 burrows", "134 burrows")
+    hand_back(monkeypatch, rid)
+    cli("reject", "c1")
+    edit(repo, "three occasions", "four occasions")
+    respond(monkeypatch)
+    d = cli("exchange")
+    assert [x["after"] for x in d["items"]] == ["120", "four"]
+    assert d["items"][1]["decisions"] == []
+    assert "four occasions" in exchange.source(repo, d, d["items"][0]["id"])
+
+
+def test_missing_or_ambiguous_pair_shows_source_without_claiming_decisions(repo, monkeypatch):
+    two_edits(repo, monkeypatch, True)
+    rv = review.active(repo)
+    _, _, end = revisions(repo)
+    actual = exchange.read(rv)
+    target = actual["to"]["record"]
+    tree = git(repo, "rev-parse", f"{target}^{{tree}}").strip()
+    twin = git(repo, "commit-tree", tree, "-p", end, "-m", "another recording").strip()
+    both = git(repo, "commit-tree", tree, "-p", target, "-p", twin, "-m", "merge").strip()
+    git(repo, "update-ref", "HEAD", both)
+    d = exchange.read(rv)
+    assert d["items"][1]["after"] == "132"
+    assert d["decisions"] == [] and "unique" in d["coverage"]["issues"][0]
+    assert d["coverage"]["decisions"] == "unavailable"
+
+
+def test_latest_question_requires_the_same_paper_and_cannot_contest(repo, monkeypatch):
+    two_edits(repo, monkeypatch, True)
+    rv = review.active(repo)
+    latest = exchange.read(rv)
+    item = latest["items"][0]["id"]
+    target = exchange.placement(rv, latest, item)
+    assert target["quote"] == "demonstrates"
+    with pytest.raises(ScrivError, match="latest"):
+        exchange.placement(rv, exchange.read(rv, 1), item)
+    edit(repo, "132", "140")
+    with pytest.raises(StaleRevision):
+        exchange.comment(rv, item, "Still correct?", target["rev"])
+    t = exchange.comment(rv, item, "Still correct?", rv.rev())
+    assert t["anchor"]["exact"] == target["quote"]
+    assert rv.rec["changes"][0]["decision"] == "accepted"
+    edit(repo, "demonstrates", "negates")
+    with pytest.raises(ScrivError, match="changed"):
+        exchange.placement(rv, latest, item)

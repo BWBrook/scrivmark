@@ -15,6 +15,9 @@ is out, and `scrivmark --version` shows which one you have.
 - See changes between handovers directly from sign-off or Items. Compare
   returned and received wording, including changes with no associated decision
   or comment. Use `exchange --json` from the CLI.
+- Read received wording beside proposals, decisions, reasons, previous contests
+  and replies. Expand unchanged acceptances, check uncertain matches in the
+  source and ask about a passage without contesting the decision.
 
 - Open different papers in different Hub tabs. Each paper has a separate
   address, local drafts and reading view. The inbox shows the current turn,

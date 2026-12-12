@@ -5,7 +5,158 @@ const Exchange = (() => {
   const body = box.querySelector(".ex-body");
   const title = box.querySelector("h2");
   let ticket = 0, data = null, selected = 0, clean = false, query = "";
-  const changes = () => data.items;
+  let rows = [], all = false, folded = [], openedAt = "";
+  const changes = () => rows;
+  const live = () => !readonly() && !data.preview && !$("#preflightbox").open &&
+    data.to.turn === data.turns && data.from.turn === data.turns - 1 && openedAt === S.st.rev;
+  const foldedOutcome = c => c.decision === "accepted" && ["exact","unchanged_passage"].includes(c.outcome);
+
+  function prepare() {
+    const rank = new Map(data.order.map((f, i) => [f,i]));
+    const linked = new Set(data.items.flatMap(x => [...x.decisions, ...x.threads]));
+    rows = [...data.items];
+    folded = [];
+    for (const c of data.decisions) {
+      if (linked.has(c.id)) continue;
+      if (foldedOutcome(c) && c.new) folded.push(c);
+      if (!all && (!c.new || foldedOutcome(c))) continue;
+      rows.push({ kind:"decision", file:c.file, id:c.item_id, line:c.line, new_range:c.new_range,
+        before:c.original, after:c.proposed, decisions:[c.id], threads:[] });
+    }
+    for (const t of data.threads) {
+      if (linked.has(t.id) || (!all && !t.new)) continue;
+      rows.push({kind:"discussion", file:t.file, id:t.item_id, line:t.line, new_range:t.new_range,
+        label:short(t.messages.at(-1)?.body || t.quote), threads:[t.id], decisions:[]});
+    }
+    for (const a of data.answers) {
+      if (all || a.new) rows.push({kind:"answer", file:a.file, id:a.item_id, label:short(a.question),
+        answer:a, decisions:[], threads:[]});
+    }
+    const order = x => rank.get(x.file) ?? Infinity;
+    if (all) rows.sort((a,b) => order(a)-order(b) || (a.line ?? Infinity) - (b.line ?? Infinity)
+      || (a.new_range?.[0] ?? Infinity) - (b.new_range?.[0] ?? Infinity));
+  }
+
+  function reveal(id) {
+    all = true; prepare();
+    selected = Math.max(0, rows.findIndex(x => x.id === id));
+    drawPanel();
+    const nav = body.querySelector(".ex-list");
+    if (nav.scrollHeight > nav.clientHeight) nav.querySelector('[aria-current="true"]')?.scrollIntoView({block:"nearest"});
+  }
+
+  function foldSummary() {
+    if (!folded.length || all) return null;
+    const groups = new Map();
+    for (const c of folded) {
+      const k = c.because ? byline(c.by, c.agent) + " · " + c.because : "";
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(c);
+    }
+    const jump = c => el("button", {onclick:() => reveal(c.item_id)}, c.id + " · " + (short(c.proposed, 32) || "Deletion"));
+    return el("details", {class:"ex-fold"}, el("summary", {}, "Accepted as written (" + folded.length + ")"),
+      ...Array.from(groups, ([why, group]) => el("div", {}, why ? el("p", {}, why, group.length > 1 ? " × " + group.length : "") : null,
+        ...group.map(jump))));
+  }
+
+  function discuss(t) {
+    box.close();
+    if (Q.open) toggleQueue(false);
+    F.resolved = true;
+    $("#f-resolved").checked = true;
+    syncBodyClasses();
+    setActive(t.id);
+    const card = $(".card[data-t='" + CSS.escape(t.id) + "']", margin);
+    card?.scrollIntoView({block:"center"});
+    card?.querySelector("button")?.focus({preventScroll:true});
+  }
+
+  function contest(c) {
+    box.close();
+    Q.kind = "change";
+    Q.contest = { id:c.id, text:"" };
+    toggleQueue(true);
+    $("#qlist .contesting")?.scrollIntoView({block:"center"});
+  }
+
+  function decision(c) {
+    const labels = {different:"Wording differs", ambiguous:"Could not locate a unique passage",
+      gone:"Could not locate", shifted:"Surrounding text changed", unchanged_passage:"Unchanged passage"};
+    const what = c.decision === "pending" && c.contested?.length ? "Contested" :
+      c.decision[0].toUpperCase() + c.decision.slice(1);
+    const same = S.st?.changes?.some(x => x.id === c.id && x.state === c.decision);
+    return el("div", {class:"ex-note"}, el("div", {class:"ex-tools"},
+      el("strong", {}, c.id + " · " + what + (c.by ? " by " + byline(c.by,c.agent) : "")),
+      labels[c.outcome] ? el("strong", {class:"ex-outcome"}, labels[c.outcome]) : null),
+      c.type === "file" ? el("p",{},c.proposed) :
+        el("dl", {}, el("dt", {}, "Original"), el("dd", {}, c.original || "No text"),
+          el("dt",{}, "Proposed"), el("dd", {}, c.proposed || "Deleted"),
+          c.received != null ? [el("dt", {}, data.preview ? "Preview" : "Received"),
+            el("dd", {}, c.received || "Deleted")] : null),
+      c.because ? el("p", {}, c.because) : null,
+      ...(c.contested || []).map(k => el("p", {}, byline(k.by,k.agent) + " contested " + k.was.decision +
+        (k.was.because ? " (“" + k.was.because + "”)" : "") + " · " + k.because)),
+      live() && same && S.st.mode === "signoff" && ["accepted","rejected"].includes(c.decision)
+        ? el("button", {onclick:() => contest(c)}, "Contest decision…") : null);
+  }
+
+  function discussion(t) {
+    const current = S.st?.threads?.find(x => x.id === t.id);
+    return el("div", {class:"ex-note"},
+      el("strong", {}, "Discussion · " + t.status + (t.placement === "unplaced" ? " · Could not locate" : "")),
+      el("p", {class:"muted"}, "“", t.quote, "”", t.received != null && t.received !== t.quote ?
+        " → " + (t.received || "Deleted") : ""),
+      ...t.messages.map(m => el("p", {}, m.new ? newTag() : null, el("strong", {}, byline(m.by,m.agent)), " · ", m.body)),
+      live() && current ? el("button", {onclick:() => discuss(t)}, "Open discussion") : null);
+  }
+
+  async function question(item, container) {
+    const draft = "response:" + item.id;
+    const q = el("textarea", {placeholder:"Ask about this passage…", "aria-label":"Question for the other side"});
+    q.value = S.compose[draft]?.text || "";
+    const remember = () => {
+      if (q.value) S.compose[draft] = {text:q.value};
+      else delete S.compose[draft];
+      saveWork(true, "compose|" + draft);
+    };
+    q.oninput = remember;
+    const status = el("p", {class:"muted small", role:"status"}, "Checking the current passage…");
+    const form = el("div", {class:"ex-note"}, status);
+    container.replaceChildren(form);
+    try {
+      const target = await api("/api/exchange?" + query + "&placement=" + item.id);
+      if (!form.isConnected) return;
+      if (target.rev !== openedAt) throw new Error("The round changed. Reopen this response to check the current text.");
+      const send = el("button", {class:"primary", onclick:async () => {
+        if (!q.value.trim() || send.disabled) { q.focus(); return; }
+        send.disabled = true;
+        try {
+          const t = await api("/api/comment", {exchange:item.id, rev:target.rev, body:q.value});
+          q.value = ""; remember(); box.close();
+          await load(true);
+          setActive(t.id);
+          notice("Comment added. The decision is unchanged.", 4500);
+        } catch(e) {
+          status.textContent = e.message + " Your unsent question is kept.";
+          send.disabled = false;
+        }
+      }}, "Add comment");
+      status.textContent = "Current paper · " + target.file + " · line " + target.line;
+      form.append(el("p", {}, target.prefix, el("mark", {}, target.quote), target.suffix), q,
+        el("div", {class:"ex-tools"}, send, el("button", {onclick:() => {
+          q.value = ""; remember(); container.replaceChildren();
+        }}, "Discard")));
+      q.focus();
+    } catch(e) {
+      status.textContent = e.message;
+      if (q.value) form.append(q);
+      form.append(el("button", {onclick:() => {
+        box.close();
+        if (Q.open) toggleQueue(false);
+        findBlock(item.file,item.line)?.scrollIntoView({block:"center"});
+      }}, "Select text manually"));
+    }
+  }
   const count = (n, noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 
   function label(st) {
@@ -21,7 +172,9 @@ const Exchange = (() => {
   function summary(d) {
     const c = d.counts;
     return [count(c.passages, "changed passage"), count(c.manuscript_files, "manuscript file"),
-      c.other_files ? count(c.other_files, "other file") : null].filter(Boolean).join(" · ");
+      c.other_files ? count(c.other_files, "other file") : null,
+      c.reasons ? count(c.reasons,"reason") : null, c.discussions ? count(c.discussions,"discussion") : null,
+      c.answers ? count(c.answers, "answer") : null].filter(Boolean).join(" · ");
   }
 
   async function open(st, turn = null, since = null, index = 0) {
@@ -38,6 +191,8 @@ const Exchange = (() => {
       if (ticket !== my || !box.open) return;
       if (st !== S.st) throw new Error("The round changed. Open the response again.");
       data = result;
+      openedAt = st.rev;
+      all = false; prepare();
       query = new URLSearchParams({ round: result.round, turn: result.to.turn, since: result.from.turn });
       selected = index < changes().length ? index : 0; clean = false;
       drawPanel();
@@ -79,6 +234,11 @@ const Exchange = (() => {
     return el("div", { class:"ex-tools" }, from, " → ", to,
       el("span", { class:"muted small" }, data.from.commit.slice(0,8) + " → " + data.to.commit.slice(0,8)),
       el("span", { class:"muted small" }, summary(data)),
+      data.decisions.length || data.threads.length || data.answers.length ?
+        el("button", {"aria-pressed":String(all), onclick:() => {
+          const old = changes()[selected]?.id;
+          all = !all; prepare(); selected = Math.max(0, rows.findIndex(x => x.id === old)); drawPanel();
+        }}, all ? "This exchange only" : "All changes") : null,
       !$("#preflightbox").open ? el("button", {onclick:wholePaper}, "Whole paper") : null);
   }
 
@@ -88,19 +248,25 @@ const Exchange = (() => {
       ? label(S.st) : "Compare handovers";
     const nav = el("nav", { class:"ex-list", "aria-label":"Changed passages and files" });
     list.forEach((item,i) => {
-      const change = item.kind === "file" ? item.file : short(item.before,42) + " → " + short(item.after,42);
+      const change = item.label || (item.kind === "file" ? item.file : short(item.before,42) + " → " + short(item.after,42));
+      const tag = item.restoration ? "Restored" : item.kind === "discussion" ? "Discussion" : item.kind === "decision"
+        ? "Proposal" : item.kind === "answer" ? "Answer" : item.threads.length ? "With discussion" : "";
       nav.append(el("button", { "data-index":i, "aria-current":String(selected === i),
-        onclick: () => choose(i) }, el("span", {class:"muted small"}, locationOf(item)), change));
+        onclick: () => choose(i) }, el("span", {class:"muted small"}, locationOf(item)), change, tag ? el("span",{class:"muted small"},tag) : null));
     });
+    const fold = foldSummary();
+    if (fold) nav.append(fold);
     const detail = el("section", {class:"ex-detail", "aria-label":"Selected change"});
     body.replaceChildren(toolbar(), ...data.coverage.issues.map(s => el("div", {class:"dlg-warn"}, s)),
       el("div", {class:"ex-split"}, detail, nav));
     if (list.length) showItem();
-    else detail.append(el("p", {}, "No manuscript or other file changes between these handovers. See Items for the discussion."));
+    else detail.append(el("p", {}, data.coverage.issues.length ? "No changed paths found. Check the limitations above." :
+      "No manuscript or other file changes between these handovers."), ...(folded.length ?
+        [el("p", {}, count(folded.length, "proposal") + " accepted as written. Expand the list to read the reasons.")] : []));
   }
 
   function locationOf(item) {
-    return item.kind === "file" ? data.files.find(f => f.file === item.file).kind : item.file + " · line " + item.line;
+    return item.kind === "file" ? data.files.find(f => f.file === item.file).kind : item.file + (item.line ? " · line " + item.line : " · unplaced");
   }
 
   function choose(i) {
@@ -131,24 +297,43 @@ const Exchange = (() => {
         el("p", {class:"muted small"}, [path.old_mode, path.before_id?.slice(0,12)].join(" ") + " → " +
           [path.mode, path.after_id?.slice(0,12)].join(" ")));
       if (!path.source) detail.append(el("p", {}, path.issue || "File metadata only. Inspect the content separately."));
+    } else if (item.kind === "answer") {
+      detail.append(el("p", {class:"ex-passage"}, item.answer.quote),
+        el("strong", {}, item.answer.question), el("p", {}, item.answer.answer),
+        el("p", {class:"muted"}, item.answer.by ? "Answered by " + item.answer.by : "Answered Ask"));
+    } else if (item.kind === "decision" || item.kind === "discussion") {
+      if (item.kind === "decision" && item.line) {
+        const c = data.decisions.find(x => x.id === item.decisions[0]);
+        detail.append(el("p", {class:"ex-passage"}, c.prefix, el("mark", {}, c.received), c.suffix));
+      }
     } else {
       const toggle = el("button", {class:"small", onclick:() => {
         clean = !clean; showItem(); body.querySelector(".ex-detail .ex-toggle")?.focus();
       }}, clean ? "Show changes" : "Show clean text");
       toggle.classList.add("ex-toggle");
       line.append(toggle);
+      if (item.kind === "possible_move") detail.append(el("p", {class:"dlg-warn"},
+        "Repeated passage. A move or a rewrite could explain this change. Check both sites in the source."));
       if (item.kind === "move") detail.append(el("p", {class:"muted"}, "Moved from line " + item.old_line));
       detail.append(el("p", {class:"ex-passage"}, item.prefix.replace(/\n/g, " "),
         clean ? item.after : [item.before ? el("del", {"aria-label":"Before: " + item.before}, item.before) : null,
           item.after ? el("ins", {"aria-label":"After: " + item.after}, item.after) : null], item.suffix.replace(/\n/g, " ")));
     }
-    if (path.source) {
+    for (const id of item.decisions) detail.append(decision(data.decisions.find(c => c.id === id)));
+    for (const id of item.threads) detail.append(discussion(data.threads.find(t => t.id === id)));
+    if (live() && item.new_range && !["possible_move","discussion"].includes(item.kind)) {
+      const container = el("div");
+      detail.append(el("button", {onclick:() => question(item, container)},
+        S.compose["response:" + item.id] ? "Finish question" : "Ask about this"), container);
+    }
+    if (path?.source) {
       const source = el("details", {class:"ex-source"}, el("summary", {}, "Source changes in " + path.file));
       source.ontoggle = async () => {
         if (!source.open || source.childElementCount > 1) return;
         const pre = el("pre", {}, "Loading source…");
         source.append(pre);
-        try { pre.textContent = (await api("/api/exchange?" + query + "&source=" + item.id)).diff; }
+        try { pre.textContent = (await api("/api/exchange?" + query + "&source=" +
+              data.items.find(x => x.file === item.file).id)).diff; }
         catch (e) { pre.textContent = e.message; }
       };
       detail.append(source);

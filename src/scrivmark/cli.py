@@ -422,13 +422,14 @@ def exchange_(
     round_id: Annotated[Optional[str], typer.Argument(help="Round to inspect (default: current round).")] = None,
     turn: Annotated[Optional[int], typer.Option(help="Handover number, starting at 1. Default: latest.")] = None,
     since: Annotated[Optional[int], typer.Option(help="Compare from this handover, or 0 for base.")] = None,
+    show_all: Annotated[bool, typer.Option("--all", help="Include all proposals and discussions in text output.")] = False,
     as_json: Json = False,
 ):
     """Inspect actual changes between saved handovers, independent of local edits."""
     from . import exchange
 
     result = exchange.read(review.active(_root(), round_id), turn, since)
-    _emit(result, as_json, exchange.describe(result))
+    _emit(result, as_json, exchange.describe(result, show_all))
 
 
 @app.command("open")

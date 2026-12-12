@@ -646,3 +646,17 @@ body.home #queuebtn, body.setup #queuebtn { display: none; }
   .ex-body > .ex-tools { padding: 10px; }
   .ex-toggle { margin-left: 0; }
 }
+
+.ex-note { padding: 14px 0; margin: 12px 0; border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
+.ex-note p { margin: 8px 0; white-space: pre-line; }
+.ex-detail .ex-note .ex-tools { color: inherit; font-size: inherit; }
+.ex-note dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 12px 0; }
+.ex-note dt { color: var(--muted); font-size: 13px; }
+.ex-note dd { margin: 0; white-space: pre-wrap; }
+.ex-note textarea { display:block; width:100%; min-height:90px; margin:8px 0; }
+.ex-outcome { color: var(--accent); }
+.ex-fold { margin: 14px 2px; font-size: 14px; overflow-wrap:anywhere; }
+.ex-fold summary { padding: 5px 0; }
+.ex-fold button { font-size: 13px; }
+.ex-body mark { background: var(--ins-bg); color: var(--ins); }
+.ex-body :where(button,p,.ex-detail,.ex-list) { overflow-wrap:anywhere; }
