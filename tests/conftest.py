@@ -33,3 +33,18 @@ def edit(root: Path, old: str, new: str, rel: str = "paper.md") -> None:
     text = p.read_text()
     assert old in text, old
     p.write_text(text.replace(old, new, 1))
+
+
+@pytest.fixture(scope="session")
+def browser():
+    import os
+    sync_api = pytest.importorskip("playwright.sync_api")
+    with sync_api.sync_playwright() as p:
+        try:
+            b = p.chromium.launch()
+        except sync_api.Error:
+            if os.environ.get("CI"):
+                raise
+            pytest.skip("Chromium for Playwright is not installed: uv run playwright install chromium")
+        yield b
+        b.close()

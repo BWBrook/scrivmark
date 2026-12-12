@@ -2,7 +2,6 @@
 
 Locally these skip when Chromium is not installed (`uv run playwright install
 chromium`); under CI a missing browser is a failure."""
-import os
 import socket
 import threading
 import time
@@ -29,19 +28,6 @@ SELECT = """text => {
   }
   return false;
 }"""
-
-
-@pytest.fixture(scope="session")
-def browser():
-    with sync_api.sync_playwright() as p:
-        try:
-            b = p.chromium.launch()
-        except sync_api.Error:
-            if os.environ.get("CI"):
-                raise
-            pytest.skip("Chromium for Playwright is not installed: uv run playwright install chromium")
-        yield b
-        b.close()
 
 
 @pytest.fixture
@@ -131,6 +117,7 @@ def test_a_draft_arrives_live_and_is_kept_and_applied(repo, view):
     expect(card.locator(".wording")).to_have_text("→ tests whether")
     expect(card.get_by_role("button", name="Keep & apply")).to_be_visible()
     card.get_by_role("button", name="Keep & apply").click()
+    page.get_by_role("button", name="Apply selection", exact=True).click()
     expect(page.locator(".card.draft")).to_have_count(0)
     expect(page.locator("#margin .card.open .body")).to_have_text("Too strong.")
     assert "tests whether wombats" in (repo / "paper.md").read_text()
@@ -151,6 +138,60 @@ def test_a_draft_revised_during_an_edit_is_not_overwritten(repo, view):
     expect(page.locator("#notice")).to_contain_text("changed while you were working")
     now = review.active(repo)
     assert [x["body"] for x in review.drafts(now)] == ["Second version."] and not now.rec["threads"]
+
+
+def test_competing_drafts_are_a_choice_and_history_is_visible_before_sharing(repo, view):
+    rv = rounds.start(repo)
+    anchor = review.anchor_quote(rv, "paper.md", "proves that")
+    a, b = [review.add_draft(rv, anchor, "Reason " + agent, wording, by=agent)["id"]
+            for agent, wording in (("A", "suggests that"), ("B", "asks whether"))]
+    d = review.add_draft(rv, review.anchor_quote(rv, "paper.md", "120 burrows"), "Verify.", "PRIVATE MARKER", by="C")
+    review.revise_draft(rv, d["id"], body="Check denominator.", clear_wording=True)
+    page = view()
+    page.locator("#hint").get_by_text("Compare alternatives").click()
+    box = page.get_by_role("dialog", name="Compare alternatives")
+    expect(box.get_by_role("status")).to_contain_text("Selected edits 0 · Comments 1 · Competing groups 1")
+    expect(box.locator(".shared-version").first).to_contain_text("PRIVATE MARKER")
+    expect(box.locator(".draft-choice")).to_have_count(3)
+    expect(box).to_contain_text("asks whether wombats prefer")
+    box.get_by_label("Action for " + a).select_option("keep")
+    box.get_by_label("Action for " + b).select_option("keep")
+    box.get_by_text("Preview selection", exact=True).click()
+    expect(box.get_by_role("alert")).to_contain_text("competing wording")
+    assert "proves that" in rv.text("paper.md")
+    box.get_by_label("Action for " + a).select_option("defer")
+    box.get_by_label("Action for " + d["id"]).select_option("separate")
+    box.get_by_label("Separate comment for " + d["id"]).fill("Which total?")
+    box.get_by_text("Preview selection", exact=True).click()
+    expect(box.locator(".draft-result")).to_contain_text("asks whether wombats")
+    expect(box.locator(".draft-result")).not_to_contain_text("PRIVATE MARKER")
+    page.set_viewport_size({"width": 320, "height": 640})
+    assert box.evaluate("e => e.scrollWidth <= e.clientWidth")
+    box.get_by_text("Apply selection", exact=True).click()
+    expect(box).not_to_be_visible()
+    assert "asks whether wombats" in rv.text("paper.md")
+    assert "PRIVATE MARKER" not in (repo / rv.record_rel).read_text()
+    assert {i["id"] for i in review.drafts(rv)} == {a, d["id"]}
+    assert {t["messages"][0]["body"] for t in review.active(repo).rec["threads"]} == {"Reason B", "Which total?"}
+
+
+def test_bulk_skips_a_draft_with_unsent_edits_in_the_margin(repo, view):
+    rv = rounds.start(repo)
+    d = review.add_draft(rv, review.anchor_quote(rv, "paper.md", "proves that"), "Observation.", None, by="A")
+    review.add_draft(rv, review.anchor_quote(rv, "paper.md", "should should"), "", "should", by="B")
+    page = view()
+    card = page.locator(".card.draft").filter(has_text="Observation.")
+    card.get_by_role("button", name="Edit").click()
+    card.locator("textarea").first.fill("Unsent version.")
+    page.locator("#hint").get_by_text("Compare alternatives").click()
+    box = page.get_by_role("dialog", name="Compare alternatives")
+    expect(box.get_by_label("Action for " + d["id"])).to_be_disabled()
+    expect(box.get_by_role("status")).to_contain_text("Selected edits 1 · Comments 0")
+    box.get_by_text("Apply selection", exact=True).click()
+    expect(page.locator(".card.draft")).to_have_count(1)
+    expect(card.locator("textarea").first).to_have_value("Unsent version.")
+    assert not review.active(repo).rec["threads"]
+    assert [x["id"] for x in review.drafts(rv)] == [d["id"]]
 
 
 def returned(repo, monkeypatch):

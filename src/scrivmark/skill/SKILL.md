@@ -235,7 +235,7 @@ the side's initials, so the record says which agent did what.
   open threads and source comments. Overlaps are advisory; for an item with
   wording, each overlap says what keeping it would do to that thread or
   draft: whether it stays anchored or would lose its passage, and, where
-  both propose wording, that keep all applies only the first. Read the `after`
+  both propose wording, that bulk approval leaves both for a choice. Read the `after`
   lines for edits that fit alone but jar in context. When adding, `--json
   --summary` returns only the count, ids, authors and new revision.
 - **Revising a draft.** `scrivmark revise DRAFT --wording "..."` (or `--body`,
@@ -272,11 +272,17 @@ the side's initials, so the record says which agent did what.
   opens "Name, YYYY-MM-DD" is signed by that name, others by the reviewer;
   the dry run shows who signs each. The comments stay in the source for the
   author to remove.
-- **Keeping in bulk.** The viewer has a "Keep all drafts" button at the end of
-  the document; `scrivmark keep --all` does the same. Drafts whose passage has
-  changed are left for the reviewer. Use it only when the reviewer asks, and
-  pass `--expect` with the revision the reviewer saw (`rev` from
-  `scrivmark status --json`), so drafts changed since are not kept unseen.
+- **Choosing drafts.** Only keep drafts at the reviewer's request. Start with
+  `scrivmark keep --all --dry-run --json`. Read the proposed paragraphs,
+  `shared.history` for each chosen item, `combinations`, and `left`. Bulk approval
+  skips competing proposals, edits in the same sentence and stale targets.
+  Use `keep ID... --dry-run --json` for a particular set. Incompatible choices
+  fail together. Repeat the same selection with `--expect REV --confirm TOKEN`
+  from that preview in place of `--dry-run`. Refresh on drift.
+  `--comment-only` shares the comment and earlier versions. `--wording TEXT`
+  substitutes the reviewer's text for one proposed edit. For a separate note
+  use `keep ID --separate-comment TEXT`. It credits the contributor, leaves
+  earlier versions private and leaves the draft for an explicit keep or drop.
 - **"Look at my selection."** Run `scrivmark selection --json`. It gives the
   displayed selection (`rendered`), source (`exact`), file, lines and mapping
   confidence (`selection.confidence`). A discussion anchor can span a whole

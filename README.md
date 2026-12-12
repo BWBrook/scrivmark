@@ -136,8 +136,13 @@ individual commands, to record attribution.
 
 - **Pre-pass drafts.** Ask an agent to read the manuscript and leave private
   lavender **Agent drafts** (comment-only, line edit, or comment + proposed
-  wording). Keep & apply, edit, keep comment only, drop, or approve/drop ready
-  drafts in bulk.
+  wording). **Compare alternatives** shows each suggestion in its paragraph,
+  then previews the result and the versions entering the record. **Apply
+  non-overlapping drafts** leaves competing proposals, changes to the same
+  sentence and stale wording for your choice. Keeping just the comment still
+  shares its history. **Write a separate comment** credits the contributor and
+  leaves the original private until you keep or drop it. For the same preview
+  in the terminal, run `scrivmark keep --all --dry-run --json`.
 - **Ask agent & live selections.** Select text and click **Ask agent** to queue
   blue margin questions, then tell your agent *"check my asks"* (or simply
   select text and say *"look at my selection"*). **Answered questions and

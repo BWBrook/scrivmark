@@ -23,6 +23,19 @@ local to the reviewer. Return freezes a fresh catalogue for the author. A
 bulk decision maps pending changes once and applies disjoint restorations
 per file. A whole-file rejection verifies each affected path again.
 
+An exchange compares exact saved Git objects in handover order. The first
+content commit is `returned`. Each later handover names its own content commit.
+For each endpoint the direct record-only child with the matching handover
+prefix supplies its decisions. Ambiguous history leaves the raw comparison
+available. Projecting the catalogue and checking unique unchanged paragraphs
+is a reading aid. Applying, restoring and contesting still use live checks.
+
+Draft approval builds a conflict graph on one revision. A connected group
+defers every member, but a reader may choose any disjoint subset. Uncertain
+sentence boundaries favour showing the combined paragraph. Rechecking the
+choice and its proposed shared history inside the write transaction prevents
+stale previews from changing the paper. Each file is rewritten once.
+
 Preflight builds a prospective tree using a temporary Git index. Confirmation
 binds the project, round revision, branch tips, index, working tree, options
 and destination. A local transition receipt records the intended tree and

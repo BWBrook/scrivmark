@@ -9,10 +9,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from difflib import unified_diff
-from itertools import islice
+from itertools import groupby, islice
 from pathlib import Path
 
-from . import config, gitutil, latex, record
+from . import config, draftplan, gitutil, latex, record
 from .errors import Conflict, ScrivError, StaleRevision
 from .state import LOCAL, atomic_write, local_dir, read_json, revision, transaction
 from .textdiff import diff_units, projection
@@ -1070,7 +1070,7 @@ def _rival_lost(old: str, a: dict, pr) -> bool:
     return False
 
 
-def resolve(rv: Review, a: dict, cur: str | None = None) -> dict:
+def resolve(rv: Review, a: dict, cur: str | None = None, *, origins: dict | None = None) -> dict:
     """Locate an anchor in the current text.
 
     ok, exact   the passage is where it was, unchanged;
@@ -1089,7 +1089,12 @@ def resolve(rv: Review, a: dict, cur: str | None = None) -> dict:
     cur = rv.text(a["file"]) if cur is None else cur
     if cur is None:
         return {"state": "orphan", "candidates": []}
-    old = _text_at(rv, a["file"], a["rev"])
+    key = (a["file"], a["rev"])
+    if origins is None:
+        origins = {}
+    if key not in origins:
+        origins[key] = _text_at(rv, *key)
+    old = origins[key]
     hits = _occurrences(cur, a["exact"])
     full = len(a["prefix"]) + len(a["suffix"])
     unsure = {"state": "orphan", "why": "ambiguous", "candidates": [[i, i + len(a["exact"])] for i in hits]}
@@ -1385,13 +1390,17 @@ def agents(rv: Review, also: str | None = None) -> list[str]:
     rec = rv.rec
     names = [h.get("agent") for h in rec["round"].get("handovers") or []]
     names += [c.get("agent") for c in rec["changes"]]
-    names += [e.get("by") for e in rec.get("drafted_edits") or []]
+    for e in rec.get("drafted_edits") or []:
+        names += [h.get("by") for h in e.get("history", [])] + [e.get("by")]
     names += [a.get("answered_by") for a in answered_asks(rv)]
     for t in rec["threads"]:
         names.append((t.get("resolved_by") or {}).get("agent"))
         for m in t["messages"]:
+            names += [h.get("by") for h in m.get("draft_history", []) if "wording" in h]
             names += [m.get("agent"), m.get("drafted_by")]
-    names += [d.get("by") for d in drafts(rv)] + [also]
+    for d in read_json(rv.root / rv.drafts_rel, []):
+        names += [d.get("by"), d.get("revised_by")]
+    names.append(also)
     return list(dict.fromkeys(n for n in names if n))
 
 
@@ -1468,16 +1477,16 @@ def preflight(rv: Review, items: list[dict]) -> list[dict]:
         wording = i.get("wording")
         hits = []
         for f, x, y, label, other in taken:
-            if f != a["file"] or not (s < y and x < e):
+            if f != a["file"] or not draftplan.overlap(s, e, x, y):
                 continue
             if wording is not None and other is not None:
-                fate = ("both propose wording; keep all applies only the first" if other.get("wording") is not None
+                fate = ("both propose wording; keep all leaves both for a choice" if other.get("wording") is not None
                         else _fate(rv, other["anchor"], text, s, e, wording))
                 label = f"{label} ({fate})"
             hits.append(label)
         for m, (f, x, y, w) in spans:
-            if f == a["file"] and s < y and x < e:
-                hits.append(f"item {m}" + (" (both propose wording; keep all applies only the first)"
+            if f == a["file"] and draftplan.overlap(s, e, x, y):
+                hits.append(f"item {m}" + (" (both propose wording; keep all leaves both for a choice)"
                                            if wording is not None and w is not None else ""))
         spans.append((n, (a["file"], s, e, wording)))
         out.append({"item": n, "file": a["file"], "line": text.count("\n", 0, s) + 1, "exact": a["exact"],
@@ -1515,84 +1524,106 @@ def revise_draft(rv: Review, did: str, body: str | None = None, wording: str | N
     return d
 
 
-def keep_all(rv: Review, who: str, expect: str | None = None, skip_stale_wording: bool = False) -> dict:
-    """Keep every draft, in document order, in one transaction. A draft whose
-    wording can no longer be applied (its passage changed, or an earlier draft
-    in this batch rewrote part of it) stays for the reviewer to edit or drop,
-    unless `skip_stale_wording` is set, in which case drafts with a comment are
-    kept as comments without applying their wording."""
-    order = {f: i for i, f in enumerate(rv.ms.sources)}
-    refusal = "The draft's passage has been edited since it was written, so its wording was not applied."
+def _draft_plan(rv: Review, choices: list[dict] | None, expect: str | None):
+    if rv.status != "open":
+        raise ScrivError(PHASE_ERROR[OPEN])
+    require_turn(rv)
+    rev = rv.rev()
+    if expect is not None and rev != expect:
+        raise StaleRevision("The drafts or manuscript changed. Preview them again.")
+    ds = read_json(rv.root / rv.drafts_rel, [])
+    order = {rel: n for n, rel in enumerate(rv.ms.sources)}
+    texts, origins, placed = {}, {}, []
+    for d in ds:
+        a = d["anchor"]
+        rel = a["file"]
+        if rel not in texts:
+            if rel in order:
+                config.inside(rv.root, rel)
+            texts[rel] = rv.text(rel) if rel in order else None
+        cur = texts[rel]
+        where = resolve(rv, a, cur, origins=origins) if cur is not None else {"state": "orphan"}
+        if where["state"] == "ok" and not a["exact"]:
+            point = where["range"][0]
+            if _context_score(cur, point, a) != len(a["prefix"]) + len(a["suffix"]):
+                where = {"state": "orphan"}
+        placed.append(dict(d, where=where))
+    placed.sort(key=lambda d: (order.get(d["anchor"]["file"], len(order)), d["anchor"]["file"],
+                               d["where"].get("range", [0, 0]), d["id"]))
+    plan = draftplan.build(placed, texts, choices)
+    plan.update(rev=rev, round=rv.id)
+    if rv.rev() != rev:
+        raise StaleRevision("The drafts or manuscript changed. Preview them again.")
+    proof = json.dumps([str(rv.root.resolve()), me(rv.root), plan], sort_keys=True)
+    plan["confirmation"] = hashlib.sha256(proof.encode()).hexdigest()
+    return plan, ds, texts
+
+
+def draft_plan(rv: Review, choices: list[dict] | None = None, expect: str | None = None) -> dict:
+    """None selects only non-competing drafts. An explicit empty list selects nothing."""
+    return _draft_plan(rv, choices, expect)[0]
+
+
+def keep_drafts(rv: Review, who: str, choices: list[dict] | None = None, expect: str | None = None,
+                confirmation: str | None = None) -> dict:
     with _locked(rv, expect, OPEN) as writes:
-        ds = read_json(rv.root / rv.drafts_rel, [])
-        placed = []
-        for d in ds:
-            w = resolve(rv, d["anchor"])
-            pos = w["range"] if w["state"] == "ok" else [0, 0]
-            placed.append((order.get(d["anchor"]["file"], len(order)), pos[0], pos[1], d, w))
-        placed.sort(key=lambda x: x[:3])
-        kept, left, edits, reach = [], [], {}, {}
-        for _, s, e, d, w in placed:
-            rel = d["anchor"]["file"]
-            if d["wording"] is not None:
-                cur = rv.text(rel)
-                if w["state"] != "ok" or w["how"] == "edited" or cur[s:e] != d["anchor"]["exact"]:
-                    if skip_stale_wording and d.get("body") and d["body"].strip():
-                        _keep(rv, d, d["anchor"], who, None, writes, wording=None)
-                        kept.append(d["id"])
-                    else:
-                        left.append({"id": d["id"], "reason": refusal})
-                    continue
-                if s < reach.get(rel, 0):
-                    left.append({"id": d["id"], "reason": "It overlaps a draft kept just before it, so its wording "
-                                 "was not applied."})
-                    continue
-                reach[rel] = e
-                edits.setdefault(rel, []).append((s, e, d))
-            else:
-                _keep(rv, d, d["anchor"], who, None, writes)
-            kept.append(d["id"])
-        for rel, items in edits.items():
-            cur, out, shift, spans = rv.text(rel), [], 0, []
-            pos = 0
-            for s, e, d in items:
-                out += [cur[pos:s], d["wording"]]
-                spans.append((s + shift, s + shift + len(d["wording"]), d))
-                shift += len(d["wording"]) - (e - s)
-                pos = e
-            new = "".join(out) + cur[pos:]
+        plan, ds, texts = _draft_plan(rv, choices, expect)
+        if confirmation is None and plan["confirm_required"]:
+            raise Conflict("Preview the shared history and combined wording, then confirm the selection.")
+        if confirmation is not None and confirmation != plan["confirmation"]:
+            raise StaleRevision("This selection no longer matches its preview. Preview the drafts again.")
+        lookup = {d["id"]: d for d in ds}
+        anchors = {}
+        for rel, edits in groupby(plan["edits"], key=lambda e: e["file"]):
+            new, spans = draftplan.changes(texts[rel], edits)
             writes[rel] = new
             snap = _snapshot(rv, new)
-            for s, e, d in spans:
-                anchor = {"file": rel, "rev": snap, "range": [s, e], "exact": new[s:e],
-                          "prefix": new[max(0, s - CONTEXT) : s], "suffix": new[e : e + CONTEXT]}
-                _keep(rv, d, anchor, who, d["anchor"]["exact"], writes)
-        done = set(kept)
-        writes[rv.drafts_rel] = json.dumps([d for d in ds if d["id"] not in done], indent=2, ensure_ascii=False)
-        if kept:
+            for did, (s, e) in spans.items():
+                anchors[did] = {"file": rel, "rev": snap, "range": [s, e], "exact": new[s:e],
+                                "prefix": new[max(0, s - CONTEXT):s], "suffix": new[e:e + CONTEXT]}
+        kept, dropped, comments = [], [], []
+        for item in plan["items"]:
+            did, action = item["id"], item["action"]
+            if action == "drop":
+                dropped.append(did)
+            elif "shared" in item:
+                anchor = lookup[did]["anchor"]
+                was = anchor["exact"] if did in anchors else None
+                t = _keep(rv, item["shared"], anchors.get(did, anchor), who, was)
+                if t:
+                    comments.append(t)
+                if action != "separate":
+                    kept.append(did)
+        if kept or dropped:
+            done = set(kept + dropped)
+            writes[rv.drafts_rel] = json.dumps([d for d in ds if d["id"] not in done], indent=2, ensure_ascii=False)
+        if kept or comments:
             writes[rv.record_rel] = record.dumps(rv.rec)
-    return {"kept": kept, "left": left}
+    return {"kept": kept, "dropped": dropped, "left": plan["left"], "comments": comments, "rev": rv.after}
 
 
-def drop_all(rv: Review, expect: str | None = None) -> dict:
-    """Drop every pending draft in one transaction."""
+def keep_all(rv: Review, who: str, expect: str | None = None) -> dict:
+    return keep_drafts(rv, who, expect=expect)
+
+
+def drop_all(rv: Review, expect: str | None = None, *, did: str | None = None) -> dict:
+    """Discard one or all drafts even when their source files are unavailable."""
     with _locked(rv, expect, OPEN) as writes:
         ds = read_json(rv.root / rv.drafts_rel, [])
-        dropped = [d["id"] for d in ds]
+        dropped = [d["id"] for d in ds if did is None or d["id"] == did]
+        if did is not None and not dropped:
+            raise ScrivError(f"No draft {did}")
         if dropped:
-            writes[rv.drafts_rel] = "[]"
+            rest = [d for d in ds if d["id"] != did] if did else []
+            writes[rv.drafts_rel] = json.dumps(rest, indent=2, ensure_ascii=False)
     return {"dropped": dropped}
 
 
-def _keep(rv: Review, d: dict, anchor: dict, who: str, was: str | None, writes: dict,
-          body: str | None = None, wording: str | None = None) -> dict | None:
-    """Record a kept draft: its applied wording (when `was` is given) and its
-    comment as a thread. The caller writes the record."""
-    body = d["body"] if body is None else body
-    wording = d["wording"] if wording is None else wording
-    if was is not None and d.get("by"):
+def _keep(rv: Review, d: dict, anchor: dict, who: str, was: str | None) -> dict | None:
+    body, wording = d["body"], d["wording"]
+    if was is not None and (d.get("by") or d.get("history")):
         rv.rec.setdefault("drafted_edits", []).append(
-            {"by": d["by"], "file": anchor["file"], "was": was, "wording": wording, "at": record.now(),
+            {"by": d["by"] or "", "file": anchor["file"], "was": was, "wording": wording, "at": record.now(),
              **({"history": d["history"]} if d.get("history") else {})})
     if not (body and body.strip()):
         return None
@@ -1629,29 +1660,18 @@ def triage(rv: Review, did: str, keep: bool, who: str, body: str | None = None,
            wording: str | None = None, expect: str | None = None, clear_wording: bool = False) -> dict | None:
     """Keep a draft as the reviewer's own (applying any wording as a real edit),
     or drop it."""
-    with _locked(rv, expect, OPEN) as writes:
-        ds = read_json(rv.root / rv.drafts_rel, [])
-        d = next((x for x in ds if x["id"] == did), None)
-        if d is None:
-            raise ScrivError(f"No draft {did}")
-        if keep:
-            body = d["body"] if body is None else body
-            wording = None if clear_wording else (d["wording"] if wording is None else wording)
-            if wording is None and not (body and body.strip()):
-                raise ScrivError("This draft is a line edit with no comment; drop it instead.")
-        ds.remove(d)
-        writes[rv.drafts_rel] = json.dumps(ds, indent=2, ensure_ascii=False)
-        if not keep:
-            return None
-        anchor, was = d["anchor"], None
-        if wording is not None:
-            was = anchor["exact"]
-            anchor = _apply_wording(rv, anchor, wording, writes, "The draft's passage has been edited since it "
-                                    "was written, so its wording was not applied. Edit the draft, or drop it.")
-        t = _keep(rv, d, anchor, who, was, writes, body, wording)
-        if t is not None or was is not None:
-            writes[rv.record_rel] = record.dumps(rv.rec)
-    return t
+    if not keep:
+        if not did:
+            raise ScrivError("Name the draft to drop.")
+        drop_all(rv, expect, did=did)
+        return None
+    choice = {"id": did, "action": "comment" if clear_wording else "keep"}
+    if body is not None:
+        choice["body"] = body
+    if wording is not None and not clear_wording:
+        choice["wording"] = wording
+    out = keep_drafts(rv, who, [choice], expect)
+    return next(iter(out["comments"]), None)
 
 
 # ---------------------------------------------------------------- asks

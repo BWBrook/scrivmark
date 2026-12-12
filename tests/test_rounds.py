@@ -270,18 +270,24 @@ def test_wording_only_drafts_apply_as_edits_without_a_thread(repo, tmp_path):
     assert rec["drafted_edits"][0]["by"] == "Codex (gpt-6.1-terra)" and rec["drafted_edits"][0]["was"] == "should should"
 
 
-def test_keep_all_applies_every_draft_and_leaves_conflicts(repo):
+def test_keep_all_defers_identical_proposals_until_contributors_are_chosen(repo):
     rv = rounds.start(repo)
     a = review.anchor_quote(rv, "paper.md", "should should")
     review.add_draft(rv, a, "", "should", by="Codex")
     review.add_draft(rv, a, "Also here", "should", by="Claude")
     review.add_draft(rv, review.anchor_quote(rv, "paper.md", "thermal benefits"), "Overclaim?", None)
     out = review.keep_all(review.active(repo), "BWB")
-    assert len(out["kept"]) == 2 and len(out["left"]) == 1
+    assert len(out["kept"]) == 1 and len(out["left"]) == 2
     rv = review.active(repo)
-    assert "should should" not in (repo / "paper.md").read_text() and len(review.drafts(rv)) == 1
+    assert "should should" in (repo / "paper.md").read_text() and len(review.drafts(rv)) == 2
     assert [t["messages"][0]["body"] for t in rv.rec["threads"]] == ["Overclaim?"]
-    assert rv.rec["drafted_edits"][0]["by"] == "Codex"
+    choices = [{"id": d["id"], "action": "keep"} for d in out["left"]]
+    plan = review.draft_plan(rv, choices)
+    assert len(plan["edits"]) == 1
+    review.keep_drafts(rv, "BWB", choices, plan["rev"], plan["confirmation"])
+    assert "should should" not in (repo / "paper.md").read_text()
+    assert {e["by"] for e in rv.rec["drafted_edits"]} == {"Codex", "Claude"}
+    assert [t["messages"][0]["body"] for t in rv.rec["threads"]] == ["Overclaim?", "Also here"]
 
 
 def test_batch_dry_run_reports_failures_overlaps_their_fate_and_wording_in_context(repo, tmp_path):
@@ -304,7 +310,7 @@ def test_batch_dry_run_reports_failures_overlaps_their_fate_and_wording_in_conte
     first, second = rep["checked"]
     d1, d2 = (d["id"] for d in review.drafts(rv))
     assert first["overlaps"] == [f"draft {d1} by Claude (stays anchored, on the edited text)"]
-    assert second["overlaps"] == [f"draft {d2} by Claude (both propose wording; keep all applies only the first)"]
+    assert second["overlaps"] == [f"draft {d2} by Claude (both propose wording; keep all leaves both for a choice)"]
     assert "«should»" in second["after"] and "«should should»" in second["before"]
     assert len(review.drafts(review.active(repo))) == 2
 
@@ -327,7 +333,8 @@ def test_revise_keeps_author_and_history_and_summary_is_compact(repo, tmp_path):
     rv = review.active(repo)
     d = review.drafts(rv)[0]
     assert d["by"] == "Codex" and d["wording"] == "should" and d["history"][0]["wording"] == "should not"
-    review.triage(rv, did, True, "BWB")
+    plan = review.draft_plan(rv)
+    review.keep_drafts(rv, "BWB", expect=plan["rev"], confirmation=plan["confirmation"])
     rec = review.active(repo).rec
     record.validate(rec)
     assert rec["drafted_edits"][0]["history"][0]["wording"] == "should not"

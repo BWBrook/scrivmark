@@ -60,23 +60,24 @@ def test_bulk_decide_and_draft_triage_endpoints(repo, monkeypatch):
     viewer = Viewer(repo)
     c = TestClient(build_app(viewer), base_url="http://127.0.0.1")
     c.cookies.set(viewer.cookie, viewer.token)
-    # Keep comment only on a wording draft via clear_wording
-    rev = c.get("/api/state").json()["rev"]
-    r = c.post("/api/draft", json={"draft": d1["id"], "action": "keep", "clear_wording": True, "rev": rev})
+    def apply_drafts(choices=None):
+        args = {"rev": c.get("/api/state").json()["rev"], "choices": choices}
+        plan = c.post("/api/draft/preview", json=args).json()
+        return c.post("/api/draft", json=dict(args, action="apply", confirmation=plan["confirmation"]))
+
+    r = apply_drafts([{"id": d1["id"], "action": "comment"}])
     assert r.status_code == 200
     assert "proves that" in (repo / "paper.md").read_text()
     assert len(review.active(repo).rec["threads"]) == 1
-    # Stale wording draft skipped by default keep_all, kept as comment when skip_stale_wording=True
+    # Keep only this stale comment following a new explicit selection.
     from conftest import edit
     d3 = review.add_draft(rv, review.anchor_quote(rv, "paper.md", "Wombats clearly prefer the sunniest aspect"),
                           "Overstated.", "Burrow occupancy peaked on NW slopes", by="Agent")
     edit(repo, "Wombats clearly prefer", "Wombats prefer")
-    rev = c.get("/api/state").json()["rev"]
-    r = c.post("/api/draft", json={"action": "keep_all", "rev": rev})
+    r = apply_drafts()
     assert r.status_code == 200 and r.json()["kept"] == [d2["id"]] and [x["id"] for x in r.json()["left"]] == [d3["id"]]
-    rev = c.get("/api/state").json()["rev"]
-    r = c.post("/api/draft", json={"action": "keep_all", "skip_stale_wording": True, "rev": rev})
-    assert r.status_code == 200 and r.json() == {"kept": [d3["id"]], "left": []}
+    r = apply_drafts([{"id": d3["id"], "action": "comment"}])
+    assert r.status_code == 200 and r.json()["kept"] == [d3["id"]] and not r.json()["left"]
     assert review.drafts(review.active(repo)) == []
     # Drop all on a fresh draft
     d4 = review.add_draft(rv, review.anchor_quote(rv, "paper.md", "three occasions each"), "Another note.", None, by="Agent")

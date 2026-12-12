@@ -1003,15 +1003,21 @@ def _routes(viewer: Viewer) -> Starlette:
             return JSONResponse(review.undo_live(rv, b["change"], b.get("rev")))
         return JSONResponse(review.undo(rv, b["change"], b.get("rev")))
 
+    def draft_preview(request: Request, b: dict):
+        if not b.get("rev"):
+            raise StaleRevision("Reload the drafts before previewing them.")
+        return JSONResponse(review.draft_plan(viewer.need(), b.get("choices"), b["rev"]))
+
     def triage(request: Request, b: dict):
         rv = viewer.need()
-        if b.get("action") == "keep_all":
-            return JSONResponse(review.keep_all(rv, review.who(rv), b.get("rev"), bool(b.get("skip_stale_wording"))))
         if b.get("action") == "drop_all":
             return JSONResponse(review.drop_all(rv, b.get("rev")))
-        t = review.triage(rv, b["draft"], b["action"] == "keep", review.who(rv), b.get("body"),
-                          b.get("wording"), b.get("rev"), bool(b.get("clear_wording")))
-        return JSONResponse(t or {})
+        if b.get("action") == "drop":
+            review.triage(rv, b.get("draft"), False, review.who(rv), expect=b["rev"])
+            return JSONResponse({})
+        if b.get("action") != "apply" or not b.get("confirmation"):
+            raise StaleRevision("Preview the selection before applying drafts.")
+        return JSONResponse(review.keep_drafts(rv, review.who(rv), b.get("choices"), b["rev"], b["confirmation"]))
 
     def source_get(request: Request, b: dict):
         root = viewer.need_root()
@@ -1139,6 +1145,7 @@ def _routes(viewer: Viewer) -> Starlette:
         Route("/api/message", guard(message, True), methods=["POST"]),
         Route("/api/decide", guard(decide, True), methods=["POST"]),
         Route("/api/contest", guard(contest, True), methods=["POST"]),
+        Route("/api/draft/preview", guard(draft_preview), methods=["POST"]),
         Route("/api/draft", guard(triage, True), methods=["POST"]),
         Route("/api/undo", guard(undo, True), methods=["POST"]),
         Route("/api/selection", guard(selection, True), methods=["POST"]),

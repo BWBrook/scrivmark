@@ -278,6 +278,27 @@ button.danger:hover { border-color: var(--del); background: var(--del-bg); }
 
 dialog { border: none; border-radius: 12px; box-shadow: var(--shadow); background: var(--card); color: var(--ink); max-width: 520px; max-height: calc(100vh - 32px); overflow-y: auto; }
 dialog li { margin: 6px 0; }
+.draft-dialog { width: min(740px, 96vw); max-width: 96vw; overflow-wrap: anywhere; padding: 16px 18px 0; scroll-padding-bottom: 120px; }
+.draft-dialog::backdrop { background: #1116; }
+.draft-dialog h2, .draft-dialog h4, .draft-dialog p { margin: 0 0 8px; }
+.draft-choice, .draft-result { margin-block: 14px; border-top: 1px solid var(--rule); padding-top: 12px; }
+.draft-dialog .draft-passage { white-space: pre-wrap; padding: 8px 10px; margin-block: 5px; border-left: 3px solid var(--rule); background: var(--bg); }
+.draft-dialog .proposed { background: var(--draft); border-color: var(--draft-edge); }
+.draft-dialog mark { color: var(--ink); background: var(--hl); }
+.draft-dialog .draft-warning { color: var(--warn); background: var(--warn-bg); }
+.draft-choice label, .draft-choice details { display: block; margin-top: 8px; }
+.draft-choice [hidden] { display: none; }
+.draft-choice summary { cursor: pointer; color: var(--accent); }
+.draft-choice textarea { display: block; width: 100%; resize: vertical; font: inherit; }
+.draft-choice select { max-width: 100%; }
+.draft-result h4 { margin-top: 12px; }
+.shared-version span { display: block; white-space: pre-wrap; }
+.draft-actions { position: sticky; bottom: 0; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-block: 10px;
+  font-size: 13px; background: var(--card); border-top: 1px solid var(--rule); margin-top: 14px; }
+.draft-actions p, .draft-actions [role="alert"] { flex-basis: 100%; margin: 0; }
+.draft-actions [role="alert"]:empty { display: none; }
+.draft-dialog button:disabled { opacity: .6; cursor: default; }
+@media (max-height: 500px) { .draft-actions { position: static; } }
 kbd { border: 1px solid var(--rule); border-radius: 4px; padding: 0 4px; font-size: 12px; }
 .scrv-error { white-space: pre-wrap; color: var(--del); }
 

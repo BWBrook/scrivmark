@@ -12,6 +12,11 @@ is out, and `scrivmark --version` shows which one you have.
 
 ## Unreleased
 
+- **Compare alternatives** previews competing and neighbouring draft wordings,
+  contributor histories, resulting paragraphs and the drafts left private.
+  `keep --all` skips every conflicting, same-sentence or stale proposal.
+  Explicit sets apply together. Preview with `keep --dry-run --all --json`.
+
 - See changes between handovers directly from sign-off or Items. Compare
   returned and received wording, including changes with no associated decision
   or comment. Use `exchange --json` from the CLI.

@@ -83,12 +83,13 @@ def test_keep_all_checks_revision_for_the_proposals_the_human_saw(ms):
     rv = rounds.start(ms)
     item = review.add_draft(rv, review.anchor_quote(rv, 'paper.md', '120 burrows'), '', '118 burrows', by='Agent')
     shown_revision = rv.rev()
+    plan = review.draft_plan(rv)
     before = (ms / 'paper.md').read_bytes()
     review.revise_draft(rv, item['id'], wording='10 burrows', by='Agent')
     viewer = Viewer(ms)
     client = TestClient(build_app(viewer), base_url='http://127.0.0.1')
     client.cookies.set(viewer.cookie, viewer.token)
-    response = client.post('/api/draft', json={'action':'keep_all', 'rev':shown_revision})
+    response = client.post('/api/draft', json={'action':'apply', 'rev':shown_revision, 'confirmation':plan['confirmation']})
     assert response.status_code == 409
     assert (ms / 'paper.md').read_bytes() == before
 

@@ -1,5 +1,5 @@
 """Exercise the saved exchange and the boundary between reading and acting."""
-from test_browser import browser, expect, view  # noqa: F401
+from test_browser import expect, view  # noqa: F401
 from test_exchange import cli, edit, hand_back, respond, two_edits
 from scrivmark import review
 
@@ -51,3 +51,42 @@ def test_contest_explicitly_previews_restore(repo, monkeypatch, view):
     page.locator("#qlist .contesting").get_by_text("Send back").click()
     expect(page.locator("#qlist")).to_contain_text("Observational evidence.")
     assert "It\nsuggests" in (repo / "paper.md").read_text()
+
+
+def test_alternative_text_after_reload_needs_a_new_preview(repo, view):
+    from scrivmark import rounds
+
+    rv = rounds.start(repo)
+    d = review.add_draft(rv, review.anchor_quote(rv, "paper.md", "proves that"), "", "suggests that", by="A")
+    page = view()
+    page.locator("#hint").get_by_text("Preview draft").click()
+    box = page.locator(".draft-dialog")
+    box.get_by_text("Edit before keeping").click()
+    box.get_by_label("Replacement for " + d["id"]).fill("asks whether")
+    page.reload()
+    page.locator("#hint").get_by_text("Preview draft").click()
+    expect(box.get_by_label("Action for " + d["id"])).to_have_value("defer")
+    box.get_by_text("Use saved text").click()
+    box.get_by_text("Preview selection").click()
+    expect(box.locator(".draft-result")).to_contain_text("asks whether")
+    box.get_by_text("Apply selection").click()
+    expect(box).not_to_be_visible()
+    assert "asks whether wombats" in rv.text("paper.md")
+
+
+def test_two_independent_edits_must_be_read_together(repo, view):
+    from test_draft_plan import start, propose
+
+    rv = start(repo, "We did not exclude controls. The index was was low.\n")
+    review.add_draft(rv, review.anchor_at(rv, "paper.md", 7, 11), "", "", by="A")
+    propose(rv, "exclude", "include", "B")
+    propose(rv, "was was", "was", "C")
+    page = view()
+    page.locator("#hint").get_by_text("Compare alternatives").click()
+    box = page.locator(".draft-dialog")
+    expect(box.locator(".draft-passage.draft-warning")).to_contain_text("We did include controls")
+    expect(box.locator(".draft-result")).to_contain_text("We did not exclude controls. The index was low.")
+    box.get_by_text("Apply non-overlapping drafts").click()
+    expect(box).not_to_be_visible()
+    assert rv.text("paper.md") == "We did not exclude controls. The index was low.\n"
+    assert len(review.drafts(rv)) == 2

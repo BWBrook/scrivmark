@@ -112,15 +112,14 @@ def test_overlapping_selections_use_what_comes_before(repo):
     assert map_selection("banana", "ana", "b") == (1, 4)
 
 
-def test_keep_reports_what_was_done_before_a_refusal(repo):
-    """C01: keep, drop and resolve hid the items done before one failed."""
+def test_keep_refuses_the_entire_selection_if_a_draft_is_missing(repo):
     rv = rounds.start(repo)
     d = review.add_draft(rv, review.anchor_quote(rv, "paper.md", "should should"), "", "should", by="Agent")
     r = CliRunner().invoke(app, ["keep", d["id"], "d-missing", "--json"])
     out = json.loads(r.stdout)
-    assert r.exit_code == 1 and out["done"] == [d["id"]] and out["failed"]["id"] == "d-missing"
-    assert out["remaining"] == [] and out["rev"] == review.active(repo).rev()
-    assert "should should" not in (repo / "paper.md").read_text()
+    assert r.exit_code == 1 and out["kept"] == [] and "d-missing" in out["error"]
+    assert [i["id"] for i in review.drafts(rv)] == [d["id"]] and out["rev"] == review.active(repo).rev()
+    assert "should should" in (repo / "paper.md").read_text()
 
 
 def test_lines_out_of_range_are_refused_cleanly(repo, monkeypatch):

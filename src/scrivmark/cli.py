@@ -982,22 +982,65 @@ def drafts_(as_json: Json = False):
     _emit(ds, as_json, "\n".join(lines) or "No drafts.")
 
 
+def _draft_preview(plan: dict) -> str:
+    c = plan["counts"]
+    lines = [f"{c['wordings']} text edits, {c['comments']} comments, {c['conflicts']} competing groups, "
+             f"{c['same_sentence']} same-sentence groups, {c['stale']} stale targets."]
+    for d in plan["items"]:
+        lines.append(f"{d['id']}  {d['file']}:{d.get('line', '?')}  {d['by'] or 'unnamed'}  {d['action']}")
+        lines.append(f"  {d.get('before', d['exact'])}")
+        if "after" in d:
+            lines.append(f"  → {d['after']}")
+        if d["body"]:
+            lines.append(f"  {d['body']}")
+        if d.get("shared"):
+            for v in [*d["shared"]["history"], d["shared"]]:
+                wording = "" if v.get("wording") is None else f"  → {v['wording']!r}"
+                lines.append(f"  Shared ({v.get('by') or 'unnamed'}): {v['body']}{wording}")
+    for row in plan["combinations"]:
+        lines.append(f"Possible combination ({', '.join(row['ids'])}): {row['after']}")
+    for row in plan["paragraphs"]:
+        lines.append(f"Result ({', '.join(row['ids'])}): {row['after']}")
+    lines += [f"Left {x['id']}: {x['reason']}" for x in plan["left"]]
+    lines.append(f"To apply this selection, repeat without --dry-run and add --confirm {plan['confirmation']}")
+    return "\n".join(lines)
+
+
 @app.command()
 def keep(draft_ids: Annotated[Optional[list[str]], typer.Argument()] = None,
-         all_: Annotated[bool, typer.Option("--all", help="Keep every draft, in document order.")] = False,
-         expect: Expect = None, as_json: Json = False):
-    """Keep drafts as your own comments, applying any proposed wording."""
+         all_: Annotated[bool, typer.Option("--all", help="Skip competing, same-sentence and stale proposals.")] = False,
+         comment_only: Annotated[bool, typer.Option("--comment-only", help="Keep only comments and shared history.")] = False,
+         separate_comment: Annotated[Optional[str], typer.Option(help="Post a separate comment and leave this draft private.")] = None,
+         wording: Annotated[Optional[str], typer.Option(help="Supply your own wording for one proposed edit.")] = None,
+         dry_run: DryRun = False, confirm: Confirm = None, expect: Expect = None, as_json: Json = False):
+    """Preview or keep drafts as a single choice. Use --dry-run before confirming combined edits or sharing old versions."""
     rv = review.active(_root())
-    if all_:
-        out = review.keep_all(rv, _who(rv), expect)
-        _emit(out, as_json, f"Kept {len(out['kept'])} drafts." + "".join(
-            f"\nLeft {x['id']}: {x['reason']}" for x in out["left"]))
-        return
-    if not draft_ids:
-        raise ScrivError("Name the drafts to keep, or pass --all.")
-    out = _each(draft_ids, as_json, "Kept", lambda i, did: review.triage(
-        rv, did, True, _who(rv), expect=_chain(rv, expect, i)))
-    _emit(out, as_json, "\n".join(f"kept {d}" for d in draft_ids))
+    if bool(draft_ids) == all_:
+        raise ScrivError("Name the drafts to keep, or pass --all on its own.")
+    if sum([comment_only, separate_comment is not None, wording is not None]) > 1:
+        raise ScrivError("Choose one of --comment-only, --wording or --separate-comment.")
+    if (all_ and comment_only) or (separate_comment is not None or wording is not None) and len(draft_ids or []) != 1:
+        raise ScrivError("Name one draft for this action.")
+    choices = None
+    if draft_ids:
+        choices = [{"id": did, "action": "comment" if comment_only else "keep"} for did in draft_ids]
+        if separate_comment is not None:
+            choices[0].update(action="separate", body=separate_comment)
+        if wording is not None:
+            choices[0]["wording"] = wording
+    try:
+        plan = review.draft_plan(rv, choices, expect)
+        if dry_run or (plan["confirm_required"] and not confirm):
+            _emit(plan, as_json, _draft_preview(plan))
+            raise typer.Exit(0 if dry_run else 1)
+        out = review.keep_drafts(rv, _who(rv), choices, plan["rev"], confirm or plan["confirmation"])
+    except ScrivError as error:
+        if not as_json:
+            raise
+        _emit({"error": str(error), "kind": type(error).__name__, "kept": [], "rev": rv.rev()}, True)
+        raise typer.Exit(1)
+    _emit(out, as_json, f"Kept {len(out['kept'])} drafts and posted {len(out['comments'])} comments." + "".join(
+        f"\nLeft {x['id']}: {x['reason']}" for x in out["left"]))
 
 
 @app.command()

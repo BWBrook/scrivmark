@@ -298,30 +298,13 @@ async function showOriginal() {
 
 function canApplyDraft(d) {
   return d.wording !== null && !!d.line && d.where && d.where.state === "ok"
-    && d.where.how !== "edited" && d.current === d.anchor.exact;
-}
-
-function draftPlan(drafts) {
-  const ready = drafts.filter(d => d.wording === null || canApplyDraft(d));
-  const blocked = drafts.filter(d => d.wording !== null && !canApplyDraft(d));
-  const blockedComments = blocked.filter(d => d.body && d.body.trim());
-  const apply = ready.filter(d => d.wording !== null).length;
-  return { ready, blocked, blockedComments, apply };
+    && ["exact", "moved"].includes(d.where.how) && d.current === d.anchor.exact
+    && d.anchor.selection?.replaceable !== false;
 }
 
 function draftBulkButtons(drafts, shown) {
-  const p = draftPlan(drafts);
-  const btns = [];
-  if (p.ready.length) {
-    const label = p.blocked.length
-      ? `Approve ${p.ready.length} ready draft${p.ready.length === 1 ? "" : "s"}`
-      : `Approve all ${p.ready.length} draft${p.ready.length === 1 ? "" : "s"}`;
-    btns.push(el("button", { class: "primary", onclick: ev => approveAllDrafts(drafts, shown, ev.currentTarget, false) }, label));
-  } else if (p.blockedComments.length) {
-    const n = p.blockedComments.length;
-    btns.push(el("button", { class: "primary", onclick: ev => approveAllDrafts(drafts, shown, ev.currentTarget, true) },
-      `Keep ${n === 1 ? "comment only" : `${n} comments only`}`));
-  }
+  const btns = [el("button", { class: "primary", onclick: () => reviewDrafts(shown) },
+    drafts.length === 1 ? "Preview draft" : "Compare alternatives")];
   btns.push(el("button", { class: "danger", onclick: ev => dropAllDrafts(drafts, shown, ev.currentTarget) },
     drafts.length === 1 ? "Drop draft" : "Drop all"));
   return btns;
@@ -459,14 +442,9 @@ function drawCounts() {
           !st.drafts.length ? el("button", { class: "primary", onclick: () => openPreflight("return") }, "Return review…") : null)));
     }
     if (st.drafts.length) {
-      const dp = draftPlan(st.drafts);
-      const detail = [
-        dp.apply ? `${dp.apply} with text edit${dp.apply === 1 ? "" : "s"}` : null,
-        dp.blocked.length ? `${dp.blocked.length} edit${dp.blocked.length === 1 ? "" : "s"} blocked by later changes` : null,
-      ].filter(Boolean).join(", ");
       rows.push(el("div", { class: "hint-row" },
         el("span", { class: "hint-text" },
-          `${st.drafts.length} pending agent draft${st.drafts.length === 1 ? "" : "s"} (lavender — private until approved${detail ? `; ${detail}` : ""}).`),
+          `${st.drafts.length} pending agent draft${st.drafts.length === 1 ? "" : "s"} (lavender — private until approved).`),
         el("span", { class: "hint-acts" }, ...draftBulkButtons(st.drafts, shown))));
     } else if (!p && !acc) {
       rows.push(el("div", { class: "hint-row" },
@@ -836,14 +814,14 @@ function draftCard(d) {
       `→ ${d.wording || "(delete the passage)"}`) : null);
   c.append(el("div", { class: "acts" },
     applyOk
-      ? el("button", { class: "primary", onclick: e => { e.stopPropagation(); triage(d.id, "keep", undefined, undefined, shown); } }, "Keep & apply")
+      ? el("button", { class: "primary", onclick: e => { e.stopPropagation(); reviewDrafts(shown, { id: d.id, action: "keep" }); } }, "Keep & apply")
       : hasWording && hasBody
-        ? el("button", { class: "primary", onclick: e => { e.stopPropagation(); triage(d.id, "keep", undefined, undefined, shown, true); } }, "Keep comment only")
+        ? el("button", { class: "primary", onclick: e => { e.stopPropagation(); reviewDrafts(shown, { id: d.id, action: "comment" }); } }, "Keep comment only")
         : !hasWording
-          ? el("button", { class: "primary", onclick: e => { e.stopPropagation(); triage(d.id, "keep", undefined, undefined, shown); } }, "Keep")
+          ? el("button", { class: "primary", onclick: e => { e.stopPropagation(); reviewDrafts(shown, { id: d.id, action: "keep" }); } }, "Keep")
           : null,
     el("button", { onclick: e => { e.stopPropagation(); editDraft(c, d); } }, "Edit"),
-    el("button", { onclick: e => { e.stopPropagation(); triage(d.id, "drop", undefined, undefined, shown); } }, "Drop")));
+    el("button", { onclick: e => { e.stopPropagation(); dropDraft(d.id, shown); } }, "Drop")));
   return c;
 }
 
@@ -1001,8 +979,8 @@ function editDraft(card, d, restoring = false) {
   const wording = applyOk ? composer(key, "wording", "Wording to apply") : null;
   const clear = d.wording !== null && !applyOk;
   const keep = async () => {
-    await triage(d.id, "keep", body.value, wording ? wording.value : undefined, mine.rev, clear);
-    delete S.compose[key]; touched.add(`compose|${key}`);
+    await reviewDrafts(mine.rev, { id: d.id, action: clear ? "comment" : "keep", body: body.value,
+      ...(wording ? { wording: wording.value } : {}) });
   };
   applyFold(card);
   card.append(mine.rev !== S.st.rev ? el("div", { class: "warn" }, "This draft was revised while you were editing. Cancel to see the new version.") : null,
@@ -1052,34 +1030,219 @@ zoombox.addEventListener("keydown", e => {
 });
 window.addEventListener("resize", () => { if (zoombox.open && zoomFit) setZoom(1, true); });
 
-async function approveAllDrafts(drafts, shown, btn, skipStaleWording = false) {
-  const p = draftPlan(drafts);
-  const targets = skipStaleWording ? [...p.ready, ...p.blockedComments] : p.ready;
-  const comments = targets.filter(d => d.body && d.body.trim()).length;
-  const parts = [];
-  if (comments) parts.push(`${comments} comment${comments === 1 ? "" : "s"}`);
-  if (p.apply) parts.push(`${p.apply} text edit${p.apply === 1 ? "" : "s"}`);
-  const summary = parts.length ? parts.join(" and ") : `${targets.length} draft${targets.length === 1 ? "" : "s"}`;
-  const left = drafts.length - targets.length;
-  const note = left ? ` (${left} draft${left === 1 ? "" : "s"} whose passage changed will be left for you.)` : "";
-  const msg = skipStaleWording
-    ? `Keep ${summary} as comments only (skipping stale wording edits)?${note}`
-    : `Approve ${targets.length} ready agent draft${targets.length === 1 ? "" : "s"}? This adds ${summary} as your own.${note}`;
-  if (!confirm(msg)) return;
-  const label = btn ? btn.textContent : "";
-  if (btn) { btn.disabled = true; btn.textContent = "Approving…"; }
-  try {
-    const r = await api("/api/draft", { action: "keep_all", rev: shown, ...(skipStaleWording ? { skip_stale_wording: true } : {}) },
-      `Approving ${targets.length} draft${targets.length === 1 ? "" : "s"}…`);
-    if (r.kept.length) {
-      notice(`Approved ${r.kept.length} agent draft${r.kept.length === 1 ? "" : "s"}.`
-        + (r.left.length ? ` ${r.left.length} left for you because the passage changed.` : ""), 8000);
-    } else {
-      notice(`No drafts could be applied automatically: ${r.left.length} left for you because the passage changed. Use Keep comment only, Edit, or Drop on each card.`, 10000);
-    }
-  } catch (e) { fail(e); } finally {
-    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = label; }
+function draftChoice(item, first) {
+  const title = item.id + " · " + item.file + (item.line ? " line " + item.line : "");
+  const select = el("select", { "aria-label": "Action for " + item.id },
+    el("option", { value: "defer" }, "Leave private"),
+    item.after !== undefined || item.wording === null
+      ? el("option", { value: "keep" }, item.wording === null ? "Keep comment" : "Keep & apply") : null,
+    item.wording !== null ? el("option", { value: "comment" }, "Keep comment only") : null,
+    el("option", { value: "separate" }, "Write a separate comment"),
+    el("option", { value: "drop" }, "Drop draft"));
+  select.value = item.action;
+  const field = (name, value) => {
+    const input = el("textarea", { rows: "2", "aria-label": name + " for " + item.id });
+    input.value = value ?? "";
+    return input;
+  };
+  const wording = field("Replacement", first?.wording ?? item.wording);
+  const body = field("Comment", first?.body ?? item.body);
+  const separate = field("Separate comment", "");
+  const key = "choice:" + item.id;
+  const saved = S.compose[key];
+  for (const [name, input] of Object.entries({wording, body, separate})) {
+    input.addEventListener("input", () => {
+      S.compose[key] = { ...S.compose[key], [name]: input.value, action:select.value };
+      saveWork(false, "compose|" + key);
+    });
   }
+  const edit = el("details", {}, el("summary", {}, "Edit before keeping"),
+    el("label", {}, "Replacement (empty deletes the selection)", wording), el("label", {}, "Comment", body));
+  const privateNote = el("label", {}, "Write a new comment. The original draft and earlier versions stay private. " +
+    "The contributor is credited. You must still keep or drop the draft before Return.", separate);
+  function update() {
+    edit.hidden = !["keep", "comment"].includes(select.value);
+    wording.parentElement.hidden = select.value !== "keep" || item.wording === null;
+    privateNote.hidden = select.value !== "separate";
+    if (select.value === "comment" && !body.value.trim()) edit.open = true;
+  }
+  select.onchange = update;
+  update();
+  const problem = item.reason ||
+    (item.conflicts.length ? "Competing with " + item.conflicts.join(", ") :
+      item.nearby.length ? "Read together with " + item.nearby.join(", ") : "");
+  const passage = proposed => {
+    const text = [...item.before];
+    const [start, end] = item.range.map(p => p - item.passage[0]);
+    return el("div", { class: "draft-passage" + (proposed ? " proposed" : "") },
+      text.slice(0, start).join(""), el("mark", {}, proposed ? item.wording || "(delete)" : item.exact || "(insert here)"),
+      text.slice(end).join(""));
+  };
+  const card = el("section", { class: "draft-choice", "data-id": item.id },
+    el("h4", {}, title), problem ? el("p", { class: "draft-warning" }, problem) : null,
+    item.after !== undefined ? passage(false) : el("div", { class: "draft-passage" }, item.before ?? item.exact),
+    item.after !== undefined ? passage(true) :
+      item.wording !== null ? el("div", {}, "Unavailable wording · " + (item.wording || "(delete)")) : null,
+    el("p", {}, item.body || "No comment", el("span", { class: "muted" }, item.by ? " · " + item.by : "")),
+    select, edit, privateNote);
+  if (saved) {
+    const recovery = el("div", {class:"draft-warning"}, "Unsent text from a previous comparison.",
+      ...Object.keys(saved).filter(k => k !== "action").map(k => el("p", {}, k + " · " + (saved[k] || "(empty)"))),
+      el("button", {onclick:() => {
+        if (![...select.options].some(o => o.value === saved.action)) {
+          recovery.prepend("The passage changed. Copy your text and choose a new action. ");
+          return;
+        }
+        select.value = saved.action;
+        if (saved.wording != null) wording.value = saved.wording;
+        if (saved.body != null) body.value = saved.body;
+        if (saved.separate != null) separate.value = saved.separate;
+        edit.open = true;
+        update();
+        select.dispatchEvent(new Event("input", {bubbles:true}));
+        recovery.remove();
+      }}, "Use saved text"),
+      el("button", {onclick:() => {
+        delete S.compose[key]; saveWork(true, "compose|" + key); recovery.remove();
+      }}, "Discard saved text"));
+    card.append(recovery);
+  }
+  return { card, read() {
+    const action = select.value;
+    if (action === "defer") return null;
+    const choice = { id: item.id, action };
+    if (action === "separate") choice.body = separate.value;
+    if (action === "comment" || action === "keep") choice.body = body.value;
+    if (action === "keep" && item.wording !== null) choice.wording = wording.value;
+    return choice;
+  } };
+}
+
+function draftResult(plan) {
+  const result = el("section", { class: "draft-result", tabindex: "-1" }, el("h3", {}, "What will change"));
+  for (const row of plan.paragraphs) result.append(el("h4", {}, row.file + " · " + row.ids.join(", ")),
+    el("div", { class: "draft-passage proposed" }, row.after || "(delete)"));
+  const shared = plan.items.filter(i => i.shared);
+  if (shared.length) result.append(el("h4", {}, "Shared record · including earlier versions"));
+  for (const item of shared) {
+    for (const version of [...item.shared.history, item.shared]) {
+      result.append(el("p", { class: "shared-version" },
+        el("strong", {}, item.id, version === item.shared ? " · current" : " · earlier",
+          version.by ? " · " + version.by : ""),
+        version.body ? el("span", {}, version.body) : null,
+        version.wording != null ? el("span", {}, "→ " + (version.wording || "(delete)")) : null));
+    }
+  }
+  const drop = plan.items.filter(i => i.action === "drop");
+  if (drop.length) result.append(el("p", { class: "draft-warning" }, "Drop permanently · " + drop.map(i => i.id).join(", ")));
+  if (plan.left.length) result.append(el("h4", {}, "Left private · finish before Return"),
+    el("ul", {}, plan.left.map(i => el("li", {}, i.id + " · " + i.reason))));
+  return result;
+}
+
+async function reviewDrafts(rev, first = null) {
+  if ($(".draft-dialog[open]")) return;
+  const unsent = new Set(S.st.drafts.filter(d => {
+    const edit = S.compose["draft:" + d.id];
+    return edit && (edit.text !== d.body || edit.wording !== d.wording);
+  }).map(d => d.id));
+  if (first && first.body !== undefined) unsent.delete(first.id);
+  if (first && unsent.has(first.id)) {
+    notice("Use Keep in the open editor to preview your changes to this draft.", 8000);
+    return;
+  }
+  let choices = first ? [first] : null;
+  const preview = () => api("/api/draft/preview", { rev, choices }, "Previewing drafts…");
+  let plan;
+  try {
+    plan = await preview();
+    const skip = i => unsent.has(i.id) || S.compose["choice:" + i.id];
+    if (!first && plan.items.some(i => skip(i) && i.action === "keep")) {
+      choices = plan.items.filter(i => !skip(i) && i.action === "keep")
+        .map(i => ({ id: i.id, action: "keep" }));
+      plan = await preview();
+    }
+  } catch (e) { fail(e); return; }
+  const dialog = el("dialog", { class: "draft-dialog", "aria-labelledby": "draft-title" });
+  const summary = el("p", { role: "status" });
+  const error = el("div", { role: "alert", class: "draft-warning" });
+  const list = el("div");
+  const fields = plan.items.map(i => draftChoice(i, i.id === first?.id ? first : null));
+  for (const { card } of fields) if (unsent.has(card.dataset.id)) {
+    $("select", card).disabled = true;
+    card.append(el("p", { class: "draft-warning" }, "You have unsent edits. Finish this draft in its open editor."));
+  }
+  const output = el("div");
+  for (const row of plan.combinations) list.append(el("h4", {}, "Together · " + row.ids.join(", ")),
+    el("div", { class: "draft-passage draft-warning" }, row.after || "(delete)"));
+  list.append(...fields.map(f => f.card));
+  const close = el("button", { onclick: () => dialog.close() }, "Cancel");
+  const refresh = el("button", { class: "primary", onclick: update }, "Preview selection");
+  const apply = el("button", { class: "primary", onclick: save });
+  const jump = el("button", { onclick: () => output.firstChild.focus() }, "Review result");
+  function show() {
+    const c = plan.counts;
+    summary.textContent = "Selected edits " + c.wordings + " · Comments " + c.comments + " · Competing groups " +
+      c.conflicts + " · Same sentence " + c.same_sentence + " · Stale " + c.stale + " · Drop " + c.drop;
+    output.replaceChildren(draftResult(plan), apply);
+    jump.hidden = false;
+    apply.disabled = !plan.items.some(i => i.action !== "defer");
+    apply.textContent = choices === null ? "Apply non-overlapping drafts" : "Apply selection";
+    refresh.hidden = true;
+    error.textContent = "";
+  }
+  function invalidate() {
+    apply.disabled = true;
+    refresh.hidden = false;
+    jump.hidden = true;
+    output.replaceChildren();
+    summary.textContent = "Preview your selection to check the result and shared versions.";
+    error.textContent = "";
+  }
+  async function update() {
+    choices = fields.map(f => f.read()).filter(Boolean);
+    refresh.disabled = true;
+    list.inert = true;
+    try {
+      plan = await preview();
+      show();
+      output.firstChild.focus();
+    } catch (e) { error.textContent = e.message; }
+    finally { refresh.disabled = false; list.inert = false; }
+  }
+  async function save() {
+    apply.disabled = close.disabled = list.inert = true;
+    try {
+      const r = await api("/api/draft", { action: "apply", rev, choices, confirmation: plan.confirmation });
+      dialog.close();
+      for (const id of [...r.kept, ...r.dropped]) {
+        delete S.compose["draft:" + id];
+        touched.add("compose|draft:" + id);
+      }
+      for (const i of plan.items) if (i.action !== "defer") {
+        delete S.compose["choice:" + i.id];
+        touched.add("compose|choice:" + i.id);
+      }
+      saveWork(true);
+      notice("Kept " + r.kept.length + " · Posted " + r.comments.length + " comments · Dropped " + r.dropped.length +
+        " · Left private " + r.left.length, 8000);
+    } catch (e) {
+      error.textContent = e.message;
+      if (e.stale) load(true);
+    } finally { close.disabled = list.inert = false; }
+  }
+  list.addEventListener("input", invalidate);
+  dialog.onkeydown = e => e.stopPropagation();
+  dialog.onclose = () => dialog.remove();
+  dialog.oncancel = e => { if (close.disabled) e.preventDefault(); };
+  dialog.append(el("h2", { id: "draft-title" }, "Compare alternatives"),
+    el("p", {}, "Choose between competing edits. Check changes in the same sentence together. " +
+      "When sentence breaks are unclear, check the paragraph. Keeping a comment can share earlier versions."),
+    list, output, el("div", { class: "draft-actions" }, summary, error, close, refresh, jump));
+  document.body.append(dialog);
+  show();
+  dialog.showModal();
+  if (first) fields.find(f => f.card.dataset.id === first.id)?.card.scrollIntoView({ block: "center" });
 }
 
 async function dropAllDrafts(drafts, shown, btn) {
@@ -1126,16 +1289,10 @@ async function decideAll(decision, count, shown, btn) {
 
 function keepAllBar(drafts) {
   const shown = S.st.rev;
-  const p = draftPlan(drafts);
-  const comments = p.ready.filter(d => d.body && d.body.trim()).length;
-  const bits = [];
-  if (comments) bits.push(`adds ${comments} comment${comments === 1 ? "" : "s"}`);
-  if (p.apply) bits.push(`applies ${p.apply} text edit${p.apply === 1 ? "" : "s"}`);
-  if (p.blocked.length) bits.push(`${p.blocked.length} edit${p.blocked.length === 1 ? "" : "s"} blocked because the passage changed`);
   return el("div", { class: "keepall" },
     el("div", { class: "bulktitle" }, `Pending agent draft${drafts.length === 1 ? "" : "s"} (${drafts.length})`),
     el("div", { class: "muted small" },
-      `These are the lavender agent proposals in the margin (${bits.join(", ") || "ready to review"}). Your live red/green edits and yellow comments above are already active.`),
+      `Preview the resulting paragraphs and shared history before keeping. Your live red/green edits and yellow comments above are already active.`),
     el("div", { class: "bulkacts" }, ...draftBulkButtons(drafts, shown)));
 }
 
@@ -1151,10 +1308,8 @@ function changesBulkBar(list, mode) {
       el("button", { class: "danger", onclick: ev => decideAll("reject", n, shown, ev.currentTarget) }, `Reject all ${n}`)));
 }
 
-async function triage(id, action, body, wording, rev, clear_wording = false) {
-  try {
-    await api("/api/draft", { draft: id, action, body, wording, rev, ...(clear_wording ? { clear_wording: true } : {}) });
-  } catch (e) { fail(e); throw e; }
+async function dropDraft(id, rev) {
+  try { await api("/api/draft", { draft: id, action: "drop", rev }); } catch (e) { fail(e); }
 }
 
 function setActive(id, scroll = true) {
