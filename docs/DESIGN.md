@@ -75,6 +75,51 @@ originals remain immutable. The exchange compares the two endpoint states
 so an unchanged later reply does not keep surfacing the same change. Live
 revision checks cover the current linked image, including at posting time.
 
+The closed record names its source commit. The unique direct child changing
+only the matching review record identifies the sealed round. Git ancestry
+and the earliest containing target revision distinguish that seal from
+the merge and from later work. An origin claim refers to the last fetched
+target. Missing ancestry leaves the closure explicitly unverified.
+
+Historical views use a saved manifest, source and paired decision record.
+A closed record is selected from the committed tree even if an uncommitted
+local file claims the round is still active. A comparison checks for missing
+dependencies at each endpoint. A live path must resolve within the checkout.
+A saved path is checked against its own tree, so a later working symlink
+cannot change the interpretation. No branch switch is required.
+
+The team record reports full attribution,
+earlier reasons, unresolved questions and archived answers. A separate
+response starts with an empty selection. It accepts shared point IDs tied
+to the displayed version and only evidence IDs attached to those points.
+Both formats use the same plain text and table cells. A word-size edit
+is checked against its source block so a fragment from a hidden comment,
+metadata field or link target cannot slip through as ordinary prose.
+
+A selected reference can contribute its key and a single matching title.
+The title is read from the saved CSL entry or from a sandboxed local
+conversion of that one BibTeX entry. Raw records, accounts, notes and
+attachment paths stay out of the response. Looking up a key establishes
+only that the entry was located.
+
+Images in the browser response are opt-in. The browser re-encodes visible
+pixels on an opaque canvas and embeds the PNG in the file shown in the
+preview. The CLI includes captions. No process mails or uploads the result.
+Wording and pictures that a person explicitly selects can still identify
+people or places. The preview is the last check before sharing.
+
+Carrying a question starts from a verifiable closed discussion. Its new
+anchor must match a unique current passage. The confirmation covers that
+placement, the edited question, reader, project and active round revision.
+A fresh message stores the prior round, thread and source ID. Earlier
+messages, linked evidence and decisions remain in their original round.
+
+The optional fields extend record version 1. There is no migration on read.
+Unsupported versions fail validation. For a linked round both participants
+should use the 0.14 candidate or newer. Earlier writers cannot enforce its
+evidence checks. A disconnected viewer fetches fresh state on reconnection.
+Write requests are never automatically replayed by the browser.
+
 ## Implementation status (16 November 2026, version 0.12)
 
 Built: the round lifecycle over plain git, with pull requests through `gh`;

@@ -78,9 +78,26 @@ def _text(root: Path, ref: str, rel: str) -> str:
     raise ScrivError(f"{rel} contains binary or non-UTF-8 data. Inspect it in Git.")
 
 
-def manifest(root: Path, ref: str) -> config.Manuscript:
-    ms = config.load_text(root, _text(root, ref, config.CONFIG))
-    return render.dependencies(ms, _text(root, ref, ms.files[0]))
+def manifest(root: Path, ref: str, issues: list[str] | None = None) -> config.Manuscript:
+    ms = config.load_text(root, _text(root, ref, config.CONFIG), snapshot=True)
+    try:
+        first = _text(root, ref, ms.files[0])
+    except ScrivError as e:
+        if issues is None:
+            raise
+        issues.append(f"{ref[:10]} · {e}")
+        first = None
+    ms = render.dependencies(ms, first, snapshot=True)
+    if issues is not None:
+        paths = ms.sources[1:] + ([ms.csl] if ms.csl else [])
+        if paths:
+            # Unchanged missing files will never appear in diff-tree.
+            raw = _raw(root, "--literal-pathspecs", "ls-tree", "-z", ref, "--", *paths)
+            regular = {line.split(b"\t", 1)[1] for line in raw.split(b"\0") if line.startswith(b"100")}
+            missing = [p for p in paths if p.encode() not in regular]
+            if missing:
+                issues.append(f"{ref[:10]} · Missing or non-regular source files: {', '.join(missing)}")
+    return ms
 
 
 def _context(text: str, start: int, end: int) -> dict:
@@ -126,7 +143,7 @@ def _interval(root: Path, rid: str, start: str, end: str) -> dict:
     versions = []
     for ref in (start, end):
         try:
-            versions.append(manifest(root, ref))
+            versions.append(manifest(root, ref, issues))
         except (ScrivError, ValueError, OSError) as e:
             issues.append(f"{ref[:10]} · {e}")
     order = list(dict.fromkeys(p for ms in reversed(versions) for p in ms.files))

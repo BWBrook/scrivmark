@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import config, gitutil, record, review, rounds
 from .errors import ScrivError
-from .state import atomic_write, ensure_ignored, read_json, revision, transaction
+from .state import LOCAL, atomic_write, ensure_ignored, read_json, revision, transaction
 
 CONFIG_DIR = Path.home() / ".config" / "scrivmark"
 SKIP_DIRS = {
@@ -491,6 +491,10 @@ def init_project(path_str: str, files: list[str] | None = None, bibliography: li
             "name": repo.name, "written": True, "backup": backup}
 
 
+def is_tutorial(root: Path) -> bool:
+    return (root / LOCAL / "_" / "practice").is_file()
+
+
 def create_tutorial(target: Path) -> Path:
     """Create the wombat tutorial manuscript in `target` as a fresh git repo."""
     target = target.expanduser().resolve()
@@ -501,19 +505,30 @@ def create_tutorial(target: Path) -> Path:
     g = lambda *a: subprocess.run(["git", *a], cwd=target, check=True, capture_output=True)  # noqa: E731
     ensure_ignored(target)
     g("init", "-q", "-b", "main")
+    # A practice round must also work on a first installation where Git
+    # cannot infer an identity. No account settings or real papers change.
+    if not all(gitutil.git(target, "config", "--get", f"user.{key}", check=False).strip()
+               for key in ("name", "email")):
+        g("config", "--local", "user.name", "Practice Reader")
+        g("config", "--local", "user.email", "practice@example.org")
     g("add", "-A")
     g("-c", "user.name=Sam Student", "-c", "user.email=sam@example.org", "-c", "commit.gpgsign=false",
       "commit", "-q", "--author", "Sam Student <sam@example.org>", "-m", "Draft of the wombat burrow note")
+    atomic_write(target / LOCAL / "_" / "practice", "Wombat practice manuscript\n")
     return target
 
 
-def open_tutorial() -> Path:
+def open_tutorial(*, fresh: bool = False) -> Path:
     """Return (creating if needed) the persistent practice tutorial repo for the Hub."""
     base = Path(os.environ.get("SCRIVMARK_DATA_DIR") or (Path.home() / ".local" / "share" / "scrivmark"))
     target = base / "tutorial"
     index = 1
-    while target.is_symlink() or (target.exists() and not (target / ".git").is_dir()
-                                  and (not target.is_dir() or any(target.iterdir()))):
+    while target.exists() or target.is_symlink():
+        # Reuse only our own exercise. Preserve old tutorials and unrelated
+        # repositories with the same name, including symlinks.
+        if (not fresh and not target.is_symlink() and (target / ".git").is_dir()
+                and is_tutorial(target) and not gitutil.has_remote(target)):
+            break
         index += 1
         target = base / f"tutorial-{index}"
     if not (target / ".git").exists():

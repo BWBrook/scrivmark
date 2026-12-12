@@ -80,7 +80,7 @@ class Viewer:
         self.root: Path | None = root.resolve() if root is not None else None
         self.port = port
         self.cookie = f"{COOKIE}-{port}"
-        saved = read_json(hub.hub_file() if hub_mode else viewer_file(self.root), {})
+        saved = read_json(hub.hub_file() if hub_mode else viewer_file(self.root, create=False), {})
         self.token = saved.get("token") or secrets.token_urlsafe(18)
         self.cache: tuple[str, dict] | None = None
         self.clean_cache: tuple[str, dict] | None = None
@@ -286,6 +286,7 @@ class Viewer:
             html, warnings = f"<pre class='scrv-error'>{_esc(str(e))}</pre>", ""
         data = {
             "key": key, "mode": mode, "hub": self.hub_mode,
+            "practice": hub.is_tutorial(self.root) and not gitutil.has_remote(self.root),
             "project": {"path": str(self.root), "name": self.root.name, "title": ms.title or self.root.name, "initialized": True},
             "branch": branch, "html": html, "reading_scope": self.reading_scope(rv),
             "warnings": [w for w in warnings.splitlines() if w.strip()], "coverage": coverage,
@@ -309,6 +310,9 @@ class Viewer:
             if rv.status == "open":
                 data["drafts"] = [self._place(rv, d) for d in review.drafts(rv)]
                 data["changes"] = live
+                if data["practice"]:
+                    data["sample_added"] = any(a["question"] == review.PRACTICE_QUESTION
+                                                for a in review.asks(rv, include_done=True))
             if rv.status in ("open", "returned", "responded"):
                 data["asks"] = [self._place(rv, a) for a in review.asks(rv)]
             if rv.status in ("returned", "responded", "closed"):
@@ -417,8 +421,9 @@ def _esc(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def viewer_file(root: Path) -> Path:
-    return root / LOCAL / "_" / "viewer.json"
+def viewer_file(root: Path, *, create: bool = True) -> Path:
+    folder = local_dir(root) if create else root / LOCAL / "_"
+    return folder / "viewer.json"
 
 
 def project_url(path: Path) -> str:
@@ -1031,7 +1036,7 @@ def _routes(viewer: Viewer) -> Starlette:
 
     def projects_tutorial(request: Request, b: dict):
         _need_hub()
-        repo = hub.open_tutorial()
+        repo = hub.open_tutorial(fresh=b.get("fresh") is True)
         return JSONResponse({"path": str(repo), "url": project_url(repo), "name": repo.name})
 
     def projects_forget(request: Request, b: dict):
@@ -1252,6 +1257,9 @@ def _routes(viewer: Viewer) -> Starlette:
         viewer.check_render(b)
         return JSONResponse(review.add_ask(rv, viewer.anchor_from(rv, b), b["question"], review.who(rv), b.get("rev")))
 
+    def example(request: Request, b: dict):
+        return JSONResponse(review.practice_ask(viewer.need(), b["rev"]))
+
     def ask_update(request: Request, b: dict):
         rv = viewer.need()
         item = next((a for a in review.asks(rv, include_done=True) if a["id"] == b["ask"]), None)
@@ -1346,6 +1354,7 @@ def _routes(viewer: Viewer) -> Starlette:
         Route("/api/wording", guard(wording), methods=["POST"]),
         Route("/api/suggest", guard(suggest, True), methods=["POST"]),
         Route("/api/ask", guard(ask, True), methods=["POST"]),
+        Route("/api/ask/example", guard(example, True), methods=["POST"]),
         Route("/api/ask/update", guard(ask_update, True), methods=["POST"]),
         Route("/api/hub-identity", hub_identity),
         Route("/api/stop", stop, methods=["POST"]),
@@ -1412,7 +1421,7 @@ def run(root: Path, port: int = 0, open_browser: bool = False) -> bool:
     ms = config.load(root)
     if existing := running_url(root):
         named = named_port(port, ms.viewer_port)
-        held = read_json(viewer_file(root), {}).get("port")
+        held = read_json(viewer_file(root, create=False), {}).get("port")
         if named and named != held:
             raise ScrivError(f"This repository's viewer is already running on port {held}, not {named}: {existing}\n"
                              "Use that address, or stop that viewer first.")
@@ -1440,7 +1449,7 @@ def stop(root: Path, wait: float = 5.0) -> int:
 
     if running_url(root) is None:
         raise ScrivError("No viewer is running for this repository.")
-    saved = read_json(viewer_file(root), {})
+    saved = read_json(viewer_file(root, create=False), {})
     req = urllib.request.Request(f"http://127.0.0.1:{saved['port']}/api/stop", method="POST", data=b"",
                                  headers={"x-scrivmark": saved["token"]})
     try:
@@ -1458,7 +1467,7 @@ def stop(root: Path, wait: float = 5.0) -> int:
 
 def running_url(root: Path) -> str | None:
     """The address of this repository's running viewer, if there is one."""
-    saved = read_json(viewer_file(root), {})
+    saved = read_json(viewer_file(root, create=False), {})
     if not saved.get("port") or _port_free(saved["port"]):
         return None
     try:

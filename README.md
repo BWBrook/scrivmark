@@ -1,19 +1,25 @@
 # scrivmark
 
-> **Status:** beta, developed in the open and used on real manuscripts. Try
-> the built-in 5-minute tutorial first, and please report rough edges.
-> [CHANGELOG.md](CHANGELOG.md) records each release.
+> **Release candidate 0.14.0rc1** · Try the built-in
+> [reply tutorial](src/scrivmark/tutorial/TUTORIAL.md) in a practice copy.
+> Use the same version on both sides of a round that links evidence.
+> See the [candidate checks](docs/audits/2026-12-12-reply-round.md)
+> and [changelog](CHANGELOG.md).
 
 **Track changes, margin comments, and document comparison for Markdown, Quarto,
 and LaTeX manuscripts in git — without converting to Word.**
 
-Keep your paper in plain text beside its code and data. **scrivmark** gives
-supervisors, co-authors, and AI collaborators the Word "Review" experience
-directly over your source files: rendered prose with citations, figures, tables,
-and equations; inline redline you can accept, reject, or undo one by one or in
-bulk; margin comment threads; offline-file comparison and import; and a full
-round-lifecycle manager right in the browser. Every edit touches the real
-source, and the complete review history is preserved in git.
+You suggested “suggests”. The author accepted it, then wrote “demonstrates”
+and changed a sample size from 120 to 132. Open **Since you returned it**
+and see both changes. Check the count against the table, read the answer
+beside the passage and decide whether the question is settled.
+
+Scrivmark renders the paper in a local browser. Read citations, figures,
+equations and tables alongside the comments. Suggest wording, choose between
+drafts, accept or reject edits, and preview exactly what will change hands.
+The manuscript stays in plain text beside its code and data. Git preserves
+the shared review history. Readers who do not use Git can open a selected
+response offline.
 
 ![The scrivmark viewer: a rendered manuscript with tracked changes, comments, and drafts from two AI agents in the margin](docs/img/viewer.png)
 
@@ -36,7 +42,7 @@ That's the last terminal command you need for day-to-day reviewing:
    **`http://localhost:8765`**.
 2. **Set your name once** at the top of the **Manuscripts** home screen (or run
    `scrivmark whoami`).
-3. **Click _Practice tutorial_** to try the 5-minute wombat manuscript, or click
+3. **Click _Practice tutorial_** to try the wombat manuscript, or click
    **_Open folder…_** to pick any git repository (scrivmark detects its
    manuscript files and writes `scrivmark.toml` for you).
 
@@ -71,11 +77,21 @@ You never need to type git or CLI commands during a review:
    Choose whether to publish to origin. The authors **Accept** or **Reject**
    each proposal, reply to comments and either **Close & merge…** into the
    author branch or **Send back for sign-off…** for another turn.
-5. **Compare versions or import an offline edit** — click **Compare**
+5. **Check the reply.** From sign-off, open **Since you returned it**. Look
+   for unmentioned changes and differences between accepted and received
+   wording. Pin the relevant evidence, follow up or preview the merge.
+   After closing, use **Rounds → View record** on the author branch to
+   read a saved version or prepare a short response for a reader.
+6. **Compare versions or import an offline edit** — click **Compare**
    (<kbd>c</kbd>) to inspect a read-only redline between any two git branches,
    tags, or commits — or drag-and-drop an offline-edited `.md`, `.qmd`, or
    `.tex` file from a collaborator to **Preview redline** and **Import as
    tracked changes** directly into a review round.
+
+![The reviewer’s proposed “suggests” was accepted, but “demonstrates” came back. The next change is 120 to 132.](docs/img/reply.png)
+
+*In the practice paper, the author accepted a grammar fix exactly as written.
+It stays in the expandable group while you check the two rewrites.*
 
 ---
 
@@ -142,7 +158,9 @@ You never need to type git or CLI commands during a review:
   **Full round record** downloads names, history and answered Asks. Keep that
   file for the team.
 - **Response for a reader.** Select the discussions, proposals or individual
-  changed passages to share. Tick linked evidence separately. Choose **Include
+  changed passages to share. Tick linked evidence separately. A selected
+  reference includes its key and title when available. Check the original
+  source yourself. Choose **Include
   picture** for a visible PNG copy of a figure. **Preview response** shows the
   file before download. Read the HTML offline or edit the Markdown before
   saving. These are separate files. Review your own wording and images for
@@ -340,8 +358,10 @@ The full architecture and design rationale live in
 
 ## How this work is done
 
-Developed by Barry W. Brook with AI collaborators:
+Barry W. Brook developed Scrivmark with AI collaborators.
 
+- **Codex (GPT-6)** implemented and tested the review integrity updates,
+  handover comparisons, evidence and reader responses in the 0.14 candidate.
 - **Gemini (Gemini 4 Neon, in Antigravity)** built the December 2026 UX
   overhaul and Word-Review parity features: progressive and bulk
   Accept/Reject/Undo across Reviewing and Author modes, four Markup view modes

@@ -151,12 +151,12 @@ class Library:
         manifest = self._source(config.CONFIG)
         if manifest is None:
             raise ScrivError("No readable scrivmark.toml at this version. No live files were substituted.")
-        ms = config.load_text(self.root, manifest)
+        ms = config.load_text(self.root, manifest, snapshot=ref is not None)
         for rel in ms.files:
             text = self._source(rel)
             if text is not None:
                 self._index(rel, text)
-        self.ms = render.dependencies(ms, self.texts.get(ms.files[0]))
+        self.ms = render.dependencies(ms, self.texts.get(ms.files[0]), snapshot=ref is not None)
         for rel in self.ms.bibliography:
             text = self._source(rel)
             if text is not None:

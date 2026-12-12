@@ -32,7 +32,9 @@ function blockAt(file, line) {
     || all.filter(b => spans(b)[0] <= line).pop() || null;
 }
 
+let generation = 0;
 async function load() {
+  const request = ++generation;
   busy(true);
   let st;
   try {
@@ -40,12 +42,16 @@ async function load() {
     st = await r.json();
     if (!r.ok) throw new Error(st.error || `HTTP ${r.status}`);
   } catch (e) {
+    if (request !== generation) return;
     busy(false);
-    key = null;
+    $("#conn").hidden = false;
+    if (key) return;
     doc.replaceChildren(Object.assign(document.createElement("p"), { className: "loading", textContent: `The manuscript could not be loaded: ${e.message}` }));
     return;
   }
+  if (request !== generation) return;
   busy(false);
+  if (es.readyState === EventSource.OPEN) $("#conn").hidden = true;
   if (st.key === key) return;
   ScrivmarkReading.flush();
   const fresh = scope !== st.reading_scope;
@@ -79,8 +85,5 @@ doc.addEventListener("click", e => {
   link?.postMessage({ scope, from: "read", kind: "go", file: b.dataset.file, line: spans(b)[0] });
 });
 
-const es = new EventSource(projectBase + "/api/events");
-es.onmessage = () => load();
-es.onopen = () => { $("#conn").hidden = true; };
-es.onerror = () => { $("#conn").hidden = false; };
+const es = ScrivmarkReading.connect(projectBase, load);
 load();

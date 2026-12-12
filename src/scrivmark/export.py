@@ -121,22 +121,30 @@ def _thread_blocks(rv: Review, live: bool) -> list[tuple[tuple, list[str]]]:
     return sorted(blocks, key=lambda b: b[0])
 
 
-
 def archived(root: Path, rid: str) -> Review:
     """A closed record committed on this branch, using only saved source metadata."""
-    from . import config, exchange, record, rounds
+    return named_round(root, rid, require_closed=True)
 
-    rel = record.path(root, rid).relative_to(root).as_posix()
-    raw = gitutil.show(root, "HEAD", rel)
-    if not raw:
-        raise ScrivError("No saved round with that ID on this branch.")
+
+def named_round(root: Path, rid: str, *, require_closed: bool) -> Review:
+    """Determine closure from the committed record before consulting local edits."""
+    from . import config, exchange, record, review, rounds
+
+    raw = gitutil.show(root, "HEAD", record.relative_path(rid))
     try:
-        rec = record.validate(json.loads(raw))
+        rec = record.validate(json.loads(raw)) if raw is not None else None
     except ValueError:
         raise ScrivError("This round's saved record is unreadable.") from None
+    if rec and rec["round"]["id"] != rid:
+        raise ScrivError("The saved record has a different round ID.")
+    if not rec or rec["round"]["status"] != "closed":
+        if require_closed:
+            raise ScrivError("Choose a closed round on this branch." if rec else "No saved round with that ID on this branch.")
+        rv = review.active(root, rid)
+        if rv.status == "closed":
+            raise ScrivError("This closure has not been committed. Check the round before exporting it.")
+        return rv
     rnd = rec["round"]
-    if rnd["id"] != rid or rnd["status"] != "closed":
-        raise ScrivError("Choose a closed round on this branch.")
     receipt = rounds.closure_status(root, rec)
     ref = receipt["closed_source"] if receipt["closed_commit"] else rnd.get("returned") or rnd["base"]
     try:

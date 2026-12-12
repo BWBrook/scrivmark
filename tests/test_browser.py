@@ -2,6 +2,7 @@
 
 Locally these skip when Chromium is not installed (`uv run playwright install
 chromium`); under CI a missing browser is a failure."""
+from contextlib import ExitStack, contextmanager
 import socket
 import threading
 import time
@@ -30,35 +31,40 @@ SELECT = """text => {
 }"""
 
 
+@contextmanager
+def served_page(repo, browser, width=1200, height=800, *, home=False):
+    """Keep the loopback port reserved through startup, even with several viewers."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        viewer = Viewer(None if home else repo, port, hub_mode=home)
+        server = uvicorn.Server(uvicorn.Config(build_app(viewer), host="127.0.0.1", port=port,
+                                               log_level="error", timeout_graceful_shutdown=1))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert server.started, "Local viewer did not start"
+            with browser.new_context(viewport={"width": width, "height": height}) as context:
+                page = context.new_page()
+                page.goto(f"http://127.0.0.1:{port}/?t={viewer.token}")
+                page.wait_for_selector(".hub-search" if home else "#doc .scrv-b")
+                yield page
+        finally:
+            server.should_exit = True
+            thread.join(5)
+
+
 @pytest.fixture
 def view(repo, browser):
-    """Call it once the round is set up: it serves the repository and returns a page on the viewer."""
-    made = []
+    """Call once the round is set up to open a browser on this repository."""
+    with ExitStack() as opened:
+        def open_page(*args, **kwargs):
+            return opened.enter_context(served_page(repo, browser, *args, **kwargs))
 
-    def open_page(width=1200, height=800, *, home=False):
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        viewer = Viewer(None if home else repo, port, hub_mode=home)
-        server = uvicorn.Server(uvicorn.Config(build_app(viewer), host="127.0.0.1", port=port, log_level="error",
-                                               timeout_graceful_shutdown=1))
-        thread = threading.Thread(target=server.run, daemon=True)
-        thread.start()
-        deadline = time.time() + 10
-        while not server.started and time.time() < deadline:
-            time.sleep(0.02)
-        context = browser.new_context(viewport={"width": width, "height": height})
-        made.append((server, thread, context))
-        page = context.new_page()
-        page.goto(f"http://127.0.0.1:{port}/?t={viewer.token}")
-        page.wait_for_selector(".hub-search" if home else "#doc .scrv-b")
-        return page
-
-    yield open_page
-    for server, thread, context in made:
-        context.close()
-        server.should_exit = True
-        thread.join(5)
+        yield open_page
 
 
 def select(page, text):

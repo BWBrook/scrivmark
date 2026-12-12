@@ -171,3 +171,60 @@ def test_small_changes_cannot_extract_hidden_target_or_metadata(repo, monkeypatc
             assert "Routine edits" in selected.render([p["id"] for p in catalogue["points"]], [],
                                                        compact=True)["html"]
     assert response._plain("Count 3/4 burrows at 3 kg/ha.") == "Count 3/4 burrows at 3 kg/ha."
+
+
+def test_named_archive_uses_the_committed_record_even_if_local_copy_differs(repo, monkeypatch, tmp_path):
+    two_edits(repo, monkeypatch, True)
+    rid = review.active(repo).id
+    cli("close", "--no-push")
+    path = repo / "reviews" / f"{rid}.json"
+    original = CliRunner().invoke(app, ["export", rid])
+    assert original.exit_code == 0 and "demonstrates" in original.output
+    changed = json.loads(path.read_text())
+    changed["round"].update(status="responded", statement="ONLYLOCAL")
+    path.write_text(json.dumps(changed))
+    local = CliRunner().invoke(app, ["export", rid])
+    assert local.exit_code == 0 and local.output == original.output
+    external = tmp_path / "outside.json"
+    path.rename(external)
+    path.symlink_to(external)
+    archived = CliRunner().invoke(app, ["export", rid])
+    assert archived.exit_code == 0 and archived.output == original.output
+    client = session(repo)
+    got = client.get("/api/summary", params=dict(archive=1, round=rid, format="md"))
+    assert got.status_code == 200 and got.text == original.output
+    assert path.is_symlink() and "ONLYLOCAL" in external.read_text()
+    with pytest.raises(ScrivError, match="regular file"):
+        review.active(repo, rid)
+
+
+def test_only_the_title_of_a_selected_reference_travels(repo, monkeypatch):
+    from test_evidence import REFERENCE
+    rid = cli("start")["id"]
+    (repo / "refs.bib").write_text(
+        "@article{mackenzie2002, title={Occupancy of the western ridge}, "
+        "note={PRIVATENOTE}, file={/local/PATHSECRET.pdf}, author={PRIVATEAUTHOR}}\n"
+        "@article{other, title={OTHERSECRET}}\n")
+    t = attach(repo, REFERENCE)
+    hand_back(monkeypatch, rid)
+    selected = response.Response(review.active(repo))
+    point, link = t["id"], t["links"][0]["id"]
+    assert "western ridge" not in selected.render([point], [])["html"]
+    output = selected.render([point], [link])
+    for text in [output["html"], output["markdown"]]:
+        assert "Occupancy of the western ridge" in text and "source has not been checked" in text
+        for private in ("PRIVATENOTE", "PRIVATEAUTHOR", "PATHSECRET", "OTHERSECRET", "refs.bib"):
+            assert private not in text
+
+
+def test_reference_title_requires_a_unique_saved_key_without_hidden_text():
+    def read(rel, text, key="r"):
+        return response._reference_title(dict(file=rel, text=text, identifier=key))
+
+    assert read("b.json", '{"id":"r","title":"A","note":"PRIVATE"}') == "A"
+    assert read("b.yaml", "  - id: r\n    title: A\n    note: PRIVATE") == "A"
+    assert read("b.yaml", "- id: r\n  title: A\n- id: r\n  title: B") is None
+    assert read("b.json", '{"id":"other","title":"PRIVATE"}') is None
+    assert read("b.json", '{"id":"r","title":"<span hidden>PRIVATE</span>"}') == response.OMITTED
+    assert response._plain("test@tbl-site.org") == response.OMITTED
+    assert response._plain("See @tbl-burrows") == "See @tbl-burrows"

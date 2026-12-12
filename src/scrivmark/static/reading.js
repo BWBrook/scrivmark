@@ -145,5 +145,20 @@ window.ScrivmarkReading = (() => {
   addEventListener("pagehide", flush);
   document.addEventListener("visibilitychange", () => { if (document.hidden) flush(); });
 
-  return { mount, capture, restore, flush, clear, get, set, fingerprint, get blocked() { return blocked; } };
+  // No event history is replayed by the server. Re-read once after a gap.
+  // This is always a GET. In particular, never retry an unconfirmed write.
+  function connect(base, refresh) {
+    const conn = document.getElementById("conn");
+    const channel = new EventSource(base + "/api/events");
+    channel.onmessage = () => refresh();
+    channel.onerror = () => { conn.hidden = false; };
+    channel.onopen = () => {
+      if (!conn.hidden) refresh();
+      conn.hidden = true;
+    };
+    addEventListener("online", () => refresh());
+    return channel;
+  }
+
+  return { mount, capture, restore, flush, clear, get, set, connect, fingerprint, get blocked() { return blocked; } };
 })();

@@ -14,7 +14,8 @@ INSTALL = f"uv tool install --reinstall git+{REPO}"
 
 
 def parse(v: str) -> tuple[int, ...]:
-    return tuple(int(x) for x in v.split("."))
+    version, _, candidate = v.partition("rc")
+    return (*map(int, version.split(".")), 0 if candidate else 1, int(candidate or 0))
 
 
 def latest(timeout: float = 5) -> str | None:
@@ -41,9 +42,11 @@ def status() -> tuple[bool, str]:
     new = latest()
     if new is None:
         return False, f"{__version__}; could not check for a newer release (offline?)"
-    if parse(new) <= parse(__version__):
+    if parse(new) < parse(__version__):
+        return True, f"{__version__} (development build). Latest release {new}."
+    if parse(new) == parse(__version__):
         return True, f"{__version__}, the latest release"
     src = checkout()
-    how = f"`git pull` in {src}" if src else f"`{INSTALL}`, then `scrivmark skill --install`"
+    how = f"`git pull --ff-only` in {src}" if src else f"`{INSTALL}`, then `scrivmark skill --install`"
     return False, f"{__version__}; {new} is out. Update with {how}, and restart any running viewer. " \
                   f"What changed: {REPO}/blob/main/CHANGELOG.md"

@@ -79,16 +79,22 @@ def match_target(ms: config.Manuscript, filename: str, explicit_target: str | No
                      f"{', '.join(compatible) or 'no compatible files'}")
 
 
-def _read_ref(root: Path, ms: config.Manuscript, ref: str) -> tuple[dict[str, str | None], str | None, str]:
-    """Read every manuscript source at `ref` (or the current working tree)."""
+def _resolve_ref(root: Path, ref: str) -> tuple[str | None, str]:
     if ref == WORKTREE:
-        files = {rel: (root / rel).read_text() if (root / rel).exists() else None for rel in ms.sources}
-        return files, None, "Working tree"
+        return None, "Working tree"
     if ref.startswith("-") or not gitutil.ok(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"):
         raise ScrivError(f"Unknown git ref: {ref!r}")
     sha = gitutil.rev(root, f"{ref}^{{commit}}")
-    files = {rel: gitutil.show(root, sha, rel) for rel in ms.sources}
-    label = sha[:8] if ref == sha else ref
+    return sha, sha[:8] if ref == sha else ref
+
+
+def _read_ref(root: Path, ms: config.Manuscript, ref: str) -> tuple[dict[str, str | None], str | None, str]:
+    """Read the files of a specified manuscript for offline comparison and import."""
+    sha, label = _resolve_ref(root, ref)
+    if sha is None:
+        files = {rel: (root / rel).read_text() if (root / rel).exists() else None for rel in ms.sources}
+    else:
+        files = {rel: gitutil.show(root, sha, rel) for rel in ms.sources}
     return files, sha, label
 
 
@@ -162,11 +168,11 @@ def _comparison(before: snapshots.Version, after: snapshots.Version, include_htm
 
 def compare_refs(root: Path, base_ref: str, target_ref: str = WORKTREE, include_html: bool = True) -> dict:
     """Read-only redline comparison between two git refs (or a ref and the working tree)."""
-    ms = config.load(root)
-    old_map, base_sha, base_label = _read_ref(root, ms, base_ref)
-    new_map, target_sha, target_label = _read_ref(root, ms, target_ref)
-    before = snapshots.version(root, ms, base_sha, old_map)
-    after = snapshots.version(root, ms, target_sha, new_map)
+    base_sha, base_label = _resolve_ref(root, base_ref)
+    target_sha, target_label = _resolve_ref(root, target_ref)
+    ms = config.load(root) if None in (base_sha, target_sha) else None
+    before = snapshots.version(root, ms, base_sha)
+    after = snapshots.version(root, ms, target_sha)
     return {
         "kind": "refs",
         "base_ref": base_ref,

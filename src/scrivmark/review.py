@@ -1721,6 +1721,27 @@ def add_ask(rv: Review, anchor: dict, question: str, who: str, expect: str | Non
     return item
 
 
+PRACTICE_QUESTION = "Does an empty burrow prove that no wombat uses it?"
+
+
+def practice_ask(rv: Review, expect: str) -> dict:
+    """A prewritten, optional exercise. Never run a model or generate a real attribution."""
+    from . import hub
+
+    with _locked(rv, expect, OPEN) as writes:
+        if not hub.is_tutorial(rv.root) or "paper.md" not in rv.ms.files or gitutil.has_remote(rv.root):
+            raise ScrivError("Use a local practice tutorial for the example.")
+        items = read_json(_asks_path(rv), [])
+        if any(x["question"] == PRACTICE_QUESTION for x in items):
+            raise ScrivError("The sample answer is already in this round. Find it in the return preview.")
+        item = {"id": record.new_id("q"), "anchor": anchor_quote(rv, "paper.md", "imperfect detection"),
+                "question": PRACTICE_QUESTION, "by": who(rv), "at": record.now(), "done": False,
+                "answer": "No. An animal can use a burrow without leaving a visible sign on every visit.",
+                "answered_at": record.now(), "answered_by": "Tutorial example (prewritten)"}
+        writes[rv.asks_rel] = json.dumps([*items, item], indent=2, ensure_ascii=False)
+    return item
+
+
 def update_ask(rv: Review, qid: str, answer: str | None = None, done: bool | None = None,
                wording: str | None = None, by: str | None = None, expect: str | None = None) -> dict:
     with _locked(rv, expect, LIVE) as writes:

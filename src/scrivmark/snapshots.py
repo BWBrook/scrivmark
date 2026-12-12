@@ -40,7 +40,7 @@ class Version:
                        csl=self.ms.csl if self.files.get(self.ms.csl) is not None else None)
 
 
-def version(root: Path, ms: Manuscript, sha: str | None,
+def version(root: Path, ms: Manuscript | None, sha: str | None,
             files: dict[str, str | None] | None = None, *, selected_manifest: bool = False) -> Version:
     manifest_missing = False
     if sha and not selected_manifest:
@@ -48,7 +48,10 @@ def version(root: Path, ms: Manuscript, sha: str | None,
         if text is None:
             manifest_missing = True
         else:
-            ms = config.load_text(root, text)
+            ms = config.load_text(root, text, snapshot=True)
+    if ms is None:
+        # Legacy revisions predating scrivmark.toml use the disclosed fallback.
+        ms = config.load(root)
 
     def read(path):
         if files is not None and path in files:
@@ -58,7 +61,7 @@ def version(root: Path, ms: Manuscript, sha: str | None,
         return (root / path).read_text() if (root / path).is_file() else None
 
     sources = {path: read(path) for path in ms.files}
-    ms = render.dependencies(ms, sources[ms.files[0]])
+    ms = render.dependencies(ms, sources[ms.files[0]], snapshot=sha is not None)
     for path in ms.bibliography + ([ms.csl] if ms.csl else []):
         sources[path] = read(path)
     return Version(ms, sha, sources, manifest_missing)

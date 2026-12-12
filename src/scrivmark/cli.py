@@ -78,7 +78,10 @@ def _preview(command: str, pf: dict, as_json: bool) -> None:
         lines.append("  " + pf["closure"]["label"])
     if pf.get("reconciliation"):
         lines += [f"  Sealed round versus current target: {p}" for p in pf["reconciliation"]["paths"]]
-    lines += [f"  Shared exchange with {a.get('answered_by') or 'unnamed agent'}: {a['question']} → {a['answer']}"
+    if pf.get("audience"):
+        lines.append("  " + pf["audience"])
+    lines += [f"  Shared exchange with {a.get('answered_by') or 'unnamed agent'}"
+              f"{' (dismissed)' if a.get('done') else ''}: {a['question']} → {a['answer']}"
               for a in pf.get("asks", [])]
     if pf.get("previews"):
         from . import exchange, previews
@@ -597,11 +600,9 @@ def close(round_id: Annotated[Optional[str], typer.Argument(help="Round to finis
 
 
 def _saved_review(round_id):
-    from . import export, record
+    from . import export
     root = _root()
-    if round_id and record.load(root, round_id)["round"]["status"] == "closed":
-        return export.archived(root, round_id)
-    return review.active(root, round_id)
+    return export.named_round(root, round_id, require_closed=False) if round_id else review.active(root)
 
 
 @app.command("carry")
@@ -613,7 +614,7 @@ def carry_(source: str, thread: str,
     """Check placement of an earlier question. Add it to this round only with --confirm and --expect."""
     from . import response
     result = response.carry(review.active(_root()), source, thread, file=file, quote=quote, body=body,
-                            expect=expect, confirmation=confirm, agent=by)
+                            expect=expect, confirmation=confirm, agent=_agent(by))
     if confirm is not None:
         human = f"Created {result['id']} from {source} · {thread}."
     elif result.get("issue"):

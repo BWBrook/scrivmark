@@ -59,7 +59,13 @@ async function api(path, body, label) {
   };
   const end = working(label || (body === undefined ? "Updating the page…" : "Saving…"));
   try {
-    const r = await fetch(projectBase + path, opts);
+    let r;
+    try { r = await fetch(projectBase + path, opts); }
+    catch {
+      $("#conn").hidden = false;
+      throw Object.assign(new Error("Connection interrupted. Check the current review after reconnecting before trying again."), {disconnected:true});
+    }
+    if (typeof EventSource !== "undefined" && es.readyState === EventSource.OPEN) $("#conn").hidden = true;
     const j = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
     if (!r.ok) throw Object.assign(new Error(j.error || "Something went wrong"), j);
     return j;
@@ -492,10 +498,13 @@ function drawCounts() {
           `${st.drafts.length} pending agent draft${st.drafts.length === 1 ? "" : "s"} (lavender — private until approved).`),
         el("span", { class: "hint-acts" }, ...draftBulkButtons(st.drafts, shown))));
     } else if (!p && !acc) {
+      const started = st.threads.length || asks || st.sample_added;
       rows.push(el("div", { class: "hint-row" },
-        el("span", { class: "hint-text" }, "All edits and comments are live on this review branch. Ready to hand the review back?"),
+        el("span", { class: "hint-text" }, started
+          ? "Check the comments and any answered Asks in the preview before returning your review."
+          : "Select a phrase to suggest wording, comment or pin evidence. Use the pencil for longer edits."),
         el("span", { class: "hint-acts" },
-          el("button", { class: "primary", onclick: () => openPreflight("return") }, "Return review…"))));
+          el("button", { class: started ? "primary" : "", onclick: () => openPreflight("return") }, "Return review…"))));
     }
   } else if (st.mode === "author" && p) {
     rows.push(el("div", { class: "hint-row" },
@@ -525,8 +534,47 @@ function drawCounts() {
   if (st.mode === "signoff" || st.mode === "author") $(".hint-acts", rows[0]).prepend(Exchange.button(st));
   if (st.mode === "waiting" && st.round.returned) rows.push(el("div", { class:"hint-row" },
     el("span", {class:"hint-text"}, "Read the saved handover while you wait."), Exchange.button(st)));
+  if (st.practice) rows.push(practiceGuide(st));
   hint.replaceChildren(...rows);
   hint.hidden = !rows.length;
+}
+
+function practiceGuide(st) {
+  const turn = st.round?.handovers?.length || 0;
+  const author = st.round?.author?.name || (st.round?.reviewer?.name === "Sam Student" ? "Terry Writer" : "Sam Student");
+  const steps = {
+    read: "Choose Start or open a round, or press r. You can play the reviewer and author in this local copy. After closing, use View record in Rounds to prepare a response.",
+    reviewer: "Select “proves” and suggest “suggests”. Select “120 burrows” and use Comment to ask whether the rows add up. Dismiss the sample answered Ask, then check who receives it in Return review.",
+    waiting: st.round?.status === "returned"
+      ? `Open Rounds (r). Under Identity & persona, enter ${author} and choose Switch persona to answer as the author.`
+      : "Open Rounds (r). Choose Reset under Identity & persona to sign off as the original reviewer.",
+    author: turn > 2
+      ? "Check the four rows in the table. Use the pencil to restore 120 burrows, reply to the reviewer and resolve the question. Send it back for sign-off."
+      : "Accept the edit. Reply that four groups of 30 make 120 and resolve the comment. Use the pencil to change “suggests that” to “tests whether” and 120 burrows to 132. Leave the table alone. Send back for sign-off.",
+    signoff: turn > 2
+      ? "Open Since you returned it to check the correction and reply. When satisfied, close and merge. Choose Read record and preview a response for a reader."
+      : "Open Since you returned it. Check the wording and compare the new count with the table. On the number, choose Ask about this and add a comment. Then send back to authors.",
+    closed: "Reopen the record in Rounds. Select one discussion and preview a response for a reader."
+  };
+  const guide = el("details", {class:"practice-steps"},
+    el("summary", {}, "Practice a reply round"), el("p", {}, steps[st.mode] || steps.read));
+  if (st.mode === "reviewer" && !st.sample_added) {
+    const example = el("button", {onclick:async () => {
+      example.disabled = true;
+      try {
+        await api("/api/ask/example", {rev:st.rev});
+        await load(true);
+        const card = $(".card.ask");
+        card?.scrollIntoView({block:"center"});
+        notice("This answer is a prewritten example. Dismiss its card, then open Return review to see who receives it.", 12000);
+      } catch(e) { example.disabled = false; fail(e); }
+    }}, "Add a sample answered Ask");
+    guide.append(example);
+  }
+  if (st.hub) guide.append(el("button", {onclick:e => openTutorialProject(e.currentTarget, true)},
+    "New practice copy"));
+  guide.open = $(".practice-steps")?.open ?? st.mode === "read";
+  return guide;
 }
 
 function reasonInput() {
@@ -1461,7 +1509,9 @@ function closePop() {
   S.wording = null;
   if (S.popReturn && document.contains(S.popReturn)) S.popReturn.focus();
   S.popReturn = null;
-  if (refresh) load(true);
+  // A lost reply may mean either outcome. Check the revision, keeping any
+  // new selection intact if the manuscript is still the one on screen.
+  if (refresh) load();
 }
 
 doc.addEventListener("click", e => {
@@ -1742,7 +1792,10 @@ async function suggestWording(s) {
       if (S.wording !== session) return;
       ta.readOnly = cancel.disabled = false;
       if (err.stale) session.stale();
-      else { source.hidden = false; status.textContent = err.message; }
+      else if (err.disconnected) {
+        session.stale();
+        status.textContent = "Save not confirmed. Your wording is kept. Reconnect and check the passage before trying again.";
+      } else { source.hidden = false; status.textContent = err.message; }
       place(pop, s.rect);
     }
   }
@@ -2296,6 +2349,7 @@ function renderRoundBox(info) {
         (isCur && cur.returned || r.where === "this branch" && r.status === "closed") ?
           RecordView.button(r.id, r.status === "closed", "View record") : null,
         isCur ? el("span", { class: "muted small" }, "Current")
+          : r.where === "this branch" && r.status === "closed" ? null
           : el("button", { onclick: ev => runRoundAction("/api/round/open", { round: r.id }, ev.currentTarget, "Opening…",
               res => `Opened round ${res.round} (${res.status}).` +
                 (res.needs_integration ? " Review new author work in Rounds before handing it over." : "")) }, "Open"));
@@ -2408,6 +2462,7 @@ async function openPreflight(step, cachedInfo = null, retryRound = null, resume 
       ...pf.paths.map(path => el("div", { class: pf.outside.includes(path) ? "file-warning" : "" },
         path, pf.outside.includes(path) ? " · outside manuscript" : "", pf.history_only.includes(path) ? " · history only" : "")),
       ...(pf.target_paths || []).map(path => el("div", {}, "Incoming from author · " + path)))];
+    if (pf.audience) nodes[0].append(el("strong", {class:"pf-audience"}, pf.audience));
     if (step === "close" && S.st.mode === "signoff") {
       const received = el("div", {class:"ex-tools"}, Exchange.button(S.st));
       nodes[0].append(received);
@@ -2459,8 +2514,9 @@ async function openPreflight(step, cachedInfo = null, retryRound = null, resume 
         } }, "Review the difference before reconciling")));
     }
     if (pf.asks?.length) nodes.push(el("details", { class: "dlg-sec" },
-      el("summary", {}, `${pf.asks.length} answered questions will be shared, including dismissed cards`),
-      ...pf.asks.map(a => el("div", {}, el("b", {}, a.question),
+      el("summary", {}, `${pf.asks.length} answered ${pf.asks.length === 1 ? "Ask" : "Asks"} in the record · ${pf.asks.filter(a => a.done).length} dismissed`),
+      el("p", {}, "Dismissing a card only hides it here. These answers stay in the record. Unanswered Asks stay local."),
+      ...pf.asks.map(a => el("div", {}, el("b", {}, a.question), a.done ? el("span", {class:"pill"}, "Dismissed") : null,
         a.alternative_to ? el("span", {class:"muted"}, " · Other saved answer") : null,
         el("p", {}, (a.answered_by || "Unnamed agent") + " · " + a.answer)))));
     if (state.statement !== null) {
@@ -2900,11 +2956,11 @@ async function selectProject(path, task = null) {
   } catch (e) { fail(e); }
 }
 
-async function openTutorialProject(btn) {
+async function openTutorialProject(btn, fresh = false) {
   const old = btn ? btn.textContent : "";
   if (btn) { btn.disabled = true; btn.textContent = "Opening…"; }
   try {
-    const res = await api("/api/projects/tutorial", {}, "Preparing practice tutorial…");
+    const res = await api("/api/projects/tutorial", {fresh}, "Preparing practice tutorial…");
     saveWork(true);
     location.assign(res.url);
   } catch (e) { fail(e); } finally {
@@ -3269,8 +3325,5 @@ addEventListener("resize", () => S.st && layoutMargin());
 
 // ------------------------------------------------------------------ live updates
 
-const es = new EventSource(projectBase + "/api/events");
-es.onmessage = () => load();
-es.onopen = () => { $("#conn").hidden = true; };
-es.onerror = () => { $("#conn").hidden = false; };
+const es = ScrivmarkReading.connect(projectBase, load);
 load(true);

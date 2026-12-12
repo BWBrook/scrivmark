@@ -1,105 +1,117 @@
-# Five minutes with scrivmark
+# Read a paper through a reply
 
-This folder holds a one-page practice manuscript, `paper.md`, about wombats
-and sunny burrows. It has a few problems for you to fix and comment on. You
-will play both parts: first the **reviewer**, then the **author** who
-responds. Nothing here touches Word.
+This practice manuscript asks whether wombats prefer sunny burrows. Its
+observations are invented. Play the reviewer, then the author, then the
+reviewer again. The aim is to catch a number that changes between versions
+and to decide whether the conclusion follows from the table.
 
-You need `git` and `pandoc`. Once the viewer is open, you can run the whole
-round from the browser — no terminal commands needed after starting `scrivmark
-serve`. If you are working with Claude Code, Codex or Gemini, it can run any of
-the CLI equivalents for you too.
+## Open your practice copy
 
-## 0. Open Scrivmark (no terminal needed once installed)
+Open Scrivmark and set your name in **Manuscripts**. Click **Practice
+tutorial**. In **Practice a reply round**, choose **New practice copy** if
+you have already marked this one up. Your earlier work stays where it is.
 
-If you ran `scrivmark launcher install`, just click the **Scrivmark** desktop
-shortcut (or open `http://localhost:8765`), set your name once at the top of
-the **Manuscripts** home screen, and click **Practice tutorial**.
+Prefer a separate folder? Run `scrivmark tutorial`, then `cd scrivmark-tutorial`
+and `scrivmark serve`. Open the address it prints. The rest of the exercise
+takes place in the browser. Leave `SCRIVMARK_AS` unset so you can switch
+roles. You can do the whole exercise offline.
 
-Prefer the terminal? Set your identity once and launch the viewer in this folder:
+## 1. Read as a reviewer
 
-```bash
-scrivmark whoami --name "Your Name" --statement "Reviewed by Your Name working with Claude."
-scrivmark serve
-```
+Open **Rounds** with `r` and choose **Start review round**. The badge reads
+**Reviewing**.
 
-## 1. Review it (about 3 minutes)
+1. In the Introduction select *proves*. Choose **Suggest wording**, type
+   `suggests` and press Enter. The redline shows what changed. Press
+   Shift+F10 to reach the selection menu by keyboard.
+2. In Methods select *120 burrows*. Choose **Pin beside text**. Use **Find
+   evidence** to open `tbl-occupancy`. Click each of the four counts in
+   **Burrows**. They add to 120. Which two aspects did the writer call
+   sunny? Compare their occupancy estimates.
+3. Choose **Back to sentence** and leave a **Comment** on *120 burrows*.
+   Try “Do the rows add up?” You can also attach the table to your
+   discussion from the pin. An **Ask agent** is a different kind of question.
+4. Fix the doubled *should should* in Discussion if you like. **Keep edit**
+   hides the local redline and still sends that proposal for a decision.
+   **Reject** restores the old wording where safe.
 
-Open `http://localhost:8765` in your browser, or in the browser pane beside
-your Claude, Codex or Gemini chat. Click the rounded pill at top-left (or press
-`r`) and click **Start review round** — or run `scrivmark start` beforehand.
+### Before you send
 
-Now, in the viewer:
+In **Practice a reply round**, click **Add a sample answered Ask**. The
+answer is prewritten. No agent runs. Find the blue card and **Dismiss** it.
 
-1. **Edit.** In the Introduction, the note "proves" its result. Hover over
-   that paragraph, press ✎, and change `proves that` to `tests whether`.
-   Save with Ctrl-Enter or ⌘-Enter. Your change appears as redline.
-2. **Comment.** In the Results, select *Occupancy was highest for north-west
-   burrows* and press **Comment**: "Give the estimates with their intervals."
-   You can edit the comment text or commenter name/attribution until handover.
-3. **Use your agent.** In the chat, say:
+Now open **Return review…**. Who will see the answer? Expand **1 answered
+Ask in the record** and check the dismissed label. The author will receive
+the question and answer in the review record. Anyone who later receives
+the Git history can read them too. An unanswered Ask stays local.
 
-   > Do a scrivmark pre-pass on this manuscript: leave draft comments, with
-   > suggested wording where it helps.
+Read **See what they’ll receive**. Check the paper, changes, comments,
+statement and destination. Return to the checks and click **Return review**.
+This practice copy has no remote. No message goes to anyone.
 
-   Agent drafts appear in lavender in the margin (your live comments are warm
-   yellow). **Keep & apply** or **Keep** the good ones, **Edit** if needed,
-   **Drop** the rest, or approve/drop them in bulk.
-4. **Review your edits.** Click a redline or open **Items** with `q`.
-   Choose **Keep edit** to clear the redline and still send the edit to the
-   author. **Reject** puts the original wording back. Try **Move to next** or
-   the bulk controls. Switch **Markup view** between *All markup*, *Simple
-   markup*, *No markup* and *Original*. Original is read-only. Press **§**
-   (`o`) to inspect source coverage, jump by section or toggle resolved comments
-   and source notes.
-5. **Ask about a passage.** Select *thermal benefits drive the choice of
-   burrow*, press **Ask agent**, and type "Is this overclaimed?". The question
-   waits as a blue card in your margin. Queue as many as you like while you
-   read, then tell the agent "check my asks": its answers appear on the cards.
-   For an exact source selection, **Apply wording** makes a proposed change
-   a real edit. **Comment from this** turns an answer into a comment for the
-   author. Answered questions and answers travel with the review record,
-   even if you dismiss them. Unanswered questions stay local.
-   (For a quick question, select text and just say "look at my selection".)
-   The reference list works the same way: select part of an entry to comment
-   on it.
+## 2. Answer as the author
 
-There's also a doubled word in the Discussion. Fix it or leave it for the
-agent.
+Open **Rounds**. Under **Identity & persona**, enter `Sam Student` and
+choose **Switch persona**. If that is your own name, choose another practice
+name. Close Rounds. The badge reads **Responding**.
 
-When you're done, hand the round back: click **Return review…** in the banner
-or round menu (`r`). Inspect the paper, destination, files, answered questions
-and statement before confirming. In the CLI, preview with `scrivmark return
---dry-run` and use `scrivmark return --confirm TOKEN` with the printed token.
+1. Click the proposed word *suggests* and **Accept** it. Decide any other
+   pending changes. Reply to the question with “Four groups of 30 make
+   120.” Choose **Resolve**.
+2. Try two further edits using the pencil beside each paragraph. Replace
+   `suggests that` with `tests whether`. In Methods deliberately change
+   `120 burrows` to `132 burrows`. Leave the table unchanged. This second
+   edit simulates an error introduced while answering the reviewer.
+3. Choose **Send back for sign-off…** and open **See what they’ll receive**.
+   Can you find both changes? In this exercise send the reply as it stands.
+   On a real paper you would correct the number or explain the discrepancy.
 
-## 2. Respond to it (about 2 minutes)
+For a simple copyedit the author can instead choose **Close & merge…**,
+inspect **Preview author reply** and **Preview merge into main**, then close
+directly.
 
-Now be the author — right in the same browser tab:
+## 3. Find the discrepancy
 
-1. Click the round pill at top-left (`r`) to open **Review rounds**.
-2. Under **Identity & persona**, type `Sam Student` and click **Switch
-   persona** (CLI equivalent: `scrivmark open <round id> --as "Sam Student"`).
+In **Rounds**, choose **Reset** under **Identity & persona** to resume your
+original role. Open **Since you returned it**. Move between changes with `j`
+and `k`. Compare the original, proposed and received words. The acceptance
+stands even though the author used different wording.
 
-The viewer switches straight to **Responding** mode. Click a change to
-**Accept** or **Reject** it (or press `j` to move to it and Enter to decide, or
-use **Accept all** / **Reject all**). Rejecting puts the original text back,
-and you can undo a text decision from the toast or **Items** (*Show done*).
-Reply to the comments and **Resolve** them. Edit anything you like with ✎ as
-well; your own edits never need deciding.
+Check *132* against the table again. **Flag for later** is private. To
+communicate with the author choose **Ask about this** and add a comment
+such as “The four rows still total 120. Which count is right?” Leave the
+decision alone and choose **Send back to authors…**.
 
-Then finish: click **Close & merge…** in the banner or round menu (`r`) — or
-**Send back for sign-off…** to hand the round back to the reviewer first (CLI:
-`scrivmark close` / `scrivmark respond`).
+Switch to Sam Student again, restore `120 burrows`, reply to the question
+and resolve it. Send back for sign-off. Reset your persona. Check that
+**Since you returned it** now shows the correction. Older handovers are
+still available from the version selectors.
 
-The round merges into `main`. Its full record, every change with its
-decision and every comment thread, stays in `reviews/`. See it with:
+## 4. Close and share a short response
 
-```bash
-cat reviews/*.json
-git log --oneline --graph
-```
+Choose **Close & merge…**. Check the merge preview, then close. Use **Read
+record**, or **Rounds → View record**, to see the saved paper and its history.
 
-## 3. Compare versions or import an offline edit
+- **Full round record** includes names, decisions, discussions and the
+  dismissed sample answer.
+- **Response for a reader** starts empty. Select one discussion and any
+  linked evidence you want the reader to see. Click **Preview response** and
+  check the result before downloading the offline HTML or editing the
+  Markdown. Both omit the Ask archive. Neither sends mail.
+
+To revisit the question, start a new round and open the earlier record in
+**Rounds**. **Carry this question forward** asks you to check its place in the
+new paper before creating a separate thread.
+
+## Try an agent
+
+If you work beside a coding assistant, ask it to review the paper and leave
+private drafts. Open **Compare alternatives** for overlapping wordings.
+Choose the version you want or keep only the comment. Ask the assistant to
+“check my asks” to answer any blue cards. Review its attribution and the
+sharing preview before sending a round.
+
+## Compare versions or import an offline edit
 
 Have a collaborator who edited `paper.md` outside git (in an IDE, Overleaf, or
 by email)? Click **Compare** (`c`) in the viewer:
@@ -114,7 +126,7 @@ by email)? Click **Compare** (`c`) in the viewer:
 - **Compare git versions:** pick any two branches, tags, commits or the working
   tree to inspect a read-only redline (CLI: `scrivmark compare main..HEAD`).
 
-## 4. On a real manuscript
+## On a real manuscript
 
 In the manuscript's repository:
 

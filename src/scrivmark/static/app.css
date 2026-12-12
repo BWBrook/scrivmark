@@ -811,3 +811,9 @@ body.pinned #layout {
   .rec-actions { padding:8px 0; }
   .rec-actions label { order:-1; font-size:13px; }
 }
+
+.practice-steps summary { color: var(--accent); font-weight: 600; cursor: pointer; }
+.practice-steps p { margin: 6px 0; }
+.practice-steps button { margin: 2px 8px 2px 0; }
+.pf-audience { font-size: 13px; font-weight: 600; line-height: 1.45; }
+#pf-body .pill { margin-left: 6px; }

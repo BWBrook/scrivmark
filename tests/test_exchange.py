@@ -300,3 +300,44 @@ def test_latest_question_requires_the_same_paper_and_cannot_contest(repo, monkey
     edit(repo, "demonstrates", "negates")
     with pytest.raises(ScrivError, match="changed"):
         exchange.placement(rv, latest, item)
+
+
+def test_unchanged_missing_dependency_is_visible_in_both_versions(repo):
+    git(repo, "rm", "refs.bib")
+    git(repo, "commit", "-qm", "Missing bibliography in the received manuscript")
+    first = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "commit", "-q", "--allow-empty", "-m", "No edit")
+    second = git(repo, "rev-parse", "HEAD").strip()
+    result = exchange.between(repo, "exercise", {"commit": first, "turn": 1}, {"commit": second, "turn": 2})
+    assert not result["files"]
+    for sha in (first, second):
+        assert any(sha[:10] in issue and "refs.bib" in issue for issue in result["coverage"]["issues"])
+    assert "refs.bib" in exchange.describe(result)
+
+
+def test_snapshot_paths_are_checked_in_git_and_live_paths_on_disk(repo, tmp_path):
+    from scrivmark import compare, config, evidence
+
+    first = git(repo, "rev-parse", "HEAD").strip()
+    edit(repo, "120 burrows", "132 burrows")
+    git(repo, "commit", "-qam", "Correct the count")
+    second = git(repo, "rev-parse", "HEAD").strip()
+    # A later working copy points elsewhere. A saved comparison still has
+    # both regular files and must neither use nor reject the old one.
+    outside = tmp_path / "unrelated.md"
+    outside.write_text("private placeholder outside the repository")
+    (repo / "paper.md").unlink()
+    (repo / "paper.md").symlink_to(outside)
+    with pytest.raises(ScrivError, match="outside"):
+        config.load(repo)
+    result = exchange.between(repo, "exercise", {"commit": first, "turn": 1}, {"commit": second, "turn": 2})
+    assert result["coverage"]["issues"] == []
+    assert [(x["before"], x["after"]) for x in result["items"]] == [("120", "132")]
+    assert "120 burrows" in evidence.Library(repo, first).texts["paper.md"]
+    assert "132 burrows" in evidence.Library(repo, second).texts["paper.md"]
+    whole = compare.compare_refs(repo, first, second)
+    assert "132" in whole["html"] and whole["files_changed"] == ["paper.md"]
+    assert "private placeholder" not in json.dumps([result, whole])
+    for bad in ("../x", "/x", ".git/config", "./", "reviews/private.json", ".scrivmark/cache", "scrivmark.toml"):
+        with pytest.raises(ScrivError):
+            config.load_text(repo, "[manuscript]\nfiles = " + json.dumps([bad]), snapshot=True)

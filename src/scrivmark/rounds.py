@@ -177,6 +177,9 @@ def _start(root: Path, author_branch: str | None, statement: str | None, reviewe
     if expect_base is not None and expect_base != base:
         raise StaleRevision(f"{branch} changed after the preview. Compare the documents again.")
     me = reviewer or config.identity()
+    if not all(gitutil.ok(root, "var", key) for key in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT")):
+        raise ScrivError("Git needs an author and committer identity. Configure user.name and user.email "
+                         "in this repository before starting a review. No branch was created.")
     cur_branch = gitutil.current_branch(root)
     cur_tip = gitutil.rev(root, "HEAD") if cur_branch.startswith(BRANCH_PREFIX) else None
     rid = _new_id(root, me.initials)
@@ -1334,6 +1337,16 @@ def preflight(root: Path, round_id: str | None = None, statement: str | None = N
     from . import previews
 
     pf = {**base, **snapshot, **out}
+    if action in ("return", "respond", "close"):
+        who = {"return": "author", "respond": "reviewer"}.get(action)
+        person = rv.rec["round"].get(who) if who else None
+        audience = (f"For the {who}" + (f" · {person['name']}" if person else "")
+                    if who else f"Full record on {rv.rec['round']['author_branch']}")
+        if (pf.get("publication") or {}).get("remote"):
+            audience += ". People with access to the published Git history can also read the record."
+        else:
+            audience += ". Saved locally. Anyone who later receives this Git history can read the record."
+        pf["audience"] = audience
     pf["previews"] = previews.choices(pf)
     return pf
 

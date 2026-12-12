@@ -6,8 +6,13 @@ repository with `uv tool install git+https://github.com/BWBrook/scrivmark`,
 which takes the latest `main`. `scrivmark doctor` compares the installed
 version with the newest tag.
 
-Release when something lands that a collaborator should hear about, not on
-every push.
+For an untagged candidate, use an `rc` suffix such as `0.14.0rc1` in the
+version files and changelog. Leave `date-released` unset. Check the
+[installed wheel](audits/2026-12-12-reply-round.md#repeat-the-checks) before
+choosing a stable release. `scrivmark doctor` compares candidates against
+the newest stable tag.
+
+Release when something lands that a collaborator should hear about.
 
 1. `uv version X.Y.Z` (updates `pyproject.toml` and `uv.lock`), then set
    `__version__` in `src/scrivmark/__init__.py` and `version` and

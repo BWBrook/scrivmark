@@ -31,7 +31,7 @@ command you remember is refused. Each entry is a change that can break a habit,
 a script or a note in a project's own instructions, with what to do instead.
 Rounds already returned are never affected: their record is frozen.
 
-- **Unreleased on main.** Check `scrivmark return --help` for `--confirm`
+- **0.14.0rc1.** Check `scrivmark return --help` for `--confirm`
   before using these options with an installed copy.
   - Inspect `status --json` for `live_changes` and `frozen_changes`. During an
     open review `changes --json` lists live edits with `stage: live`, `action`
@@ -49,6 +49,10 @@ Rounds already returned are never affected: their record is frozen.
     `exchange --all` includes routine acceptances in the text report.
     A question is a comment or reply. Contesting reopens a decision and can
     restore rejected text. Only contest an intended decision.
+  - Preflight includes the intended audience and dismissed answered Asks.
+    `export` without `--point` includes all those answers and contributor names.
+    Use `export --list-points --json` for a reader. Carry an earlier question
+    only by explicit choice. See Export & compare below.
   - `scrivmark inbox --json` lists local rounds and freshness. Never infer
     that a remote is current. Run a copied `exchange --item ID --json` in the
     same project. Inspect `from`, `to`, `truncated`, evidence and `allowed_actions`.

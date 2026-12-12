@@ -5,9 +5,12 @@ reader can see exactly one chosen point at a time and only its chosen evidence.
 """
 import json
 import re
+import subprocess
 import unicodedata
 from functools import lru_cache
 from html import escape
+
+import yaml
 
 from . import blocks, exchange, export, gitutil, latex, links, outcomes, previews, record, review, rounds
 from .errors import ScrivError, StaleRevision
@@ -18,7 +21,7 @@ HIDDEN = re.compile(
     r"<(?:[a-z/!?][^\n>]*>|!--)|-->|!?\[[^]]*\]\s*[(\[]|^\s*\[[^]]+\]\s*:|"
     r"\\(?:input|include|href|url|label|comment|begin\{comment)|\{[.=#]|```|~~~|"
     r"\b(?:file|data|javascript|mailto|https?):|(?:^|\s)www\.|"
-    r"(?:\b[\w.+-]+)?@(?!tbl-|fig-|eq-|sec-)[\w.-]+|[A-Z]:[\\/]|"
+    r"\b[\w.+-]+@[\w.-]+|@(?!tbl-|fig-|eq-|sec-)[\w.-]+|[A-Z]:[\\/]|"
     r"(?:^|[\s=(\[\x22'])(?![0-9]+/[0-9]+\b|(?:kg|mg|g|km|m|cm|mm|µg|kJ)/(?:m[lL]|[lL]|s|h|day|ha|kg)\b)[\w.~+-]*[/\\][\w.~+-]+|"
     r"\.(?:scrivmark|git)\b|\b[\w.-]+\.(?:q?md|tex|bib|png|jpe?g|svg|pdf|json|toml|docx?)\b|"
     r"\b[a-z0-9+/]{120,}", re.I | re.M)
@@ -36,6 +39,34 @@ def _fragment(value: str, limit: int = 1600) -> str:
         return "[long passage omitted]"
     return _plain(value) or "(empty)"
 
+
+def _reference_title(item):
+    """Read only the public title field from this one selected, saved entry."""
+    if item.get("truncated"):
+        return None
+    text, rel = item["text"], item["file"]
+    try:
+        if rel.endswith(".json"):
+            refs = [json.loads(text)]
+        elif rel.endswith((".yaml", ".yml")):
+            refs = yaml.safe_load(text)
+        elif rel.endswith((".bib", ".bibtex", ".biblatex")):
+            raw = subprocess.run(
+                ["pandoc", "--sandbox", "-f", "biblatex", "-t", "csljson"],
+                input=text, text=True, capture_output=True, check=True, timeout=4,
+            )
+            refs = json.loads(raw.stdout)
+        else:
+            return None
+    except (OSError, subprocess.SubprocessError, ValueError, yaml.YAMLError, RecursionError):
+        return None
+    if not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], dict):
+        return None
+    ref = refs[0]
+    title = ref.get("title")
+    if ref.get("id") != item["identifier"] or not isinstance(title, str) or not title.strip():
+        return None
+    return _fragment(title, 500)
 
 
 def _visible_source(root):
@@ -183,6 +214,9 @@ class Response:
         if d.get("caption"):
             blocks.append(("p", _fragment(d["caption"])))
         if kind == "reference":
+            title = _reference_title(d)
+            if title:
+                blocks.append(("quote", title))
             blocks.append(("p", "Bibliography entry located. The source has not been checked by Scrivmark."))
         elif kind == "figure":
             if picture:

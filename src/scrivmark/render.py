@@ -303,7 +303,7 @@ def issue(coverage: dict, kind: str, message: str, file: str, line: int = 1) -> 
         coverage["issues"].append(item)
 
 
-def dependencies(ms: Manuscript, text: str | None) -> Manuscript:
+def dependencies(ms: Manuscript, text: str | None, *, snapshot: bool = False) -> Manuscript:
     """Respect the manuscript's YAML when no bibliography or style was configured."""
     if not text or latex.is_tex(ms.files[0]) or not text.startswith("---"):
         return ms
@@ -321,10 +321,10 @@ def dependencies(ms: Manuscript, text: str | None) -> Manuscript:
     for key, value in data.value:
         if key.value == "bibliography" and not bib:
             entries = value.value if isinstance(value, yaml.SequenceNode) else [value]
-            bib = [config.inside(ms.root, item.value, "Bibliography") for item in entries
+            bib = [config.inside(ms.root, item.value, "Bibliography", snapshot=snapshot) for item in entries
                    if isinstance(item, yaml.ScalarNode) and item.value]
         if key.value == "csl" and not csl and isinstance(value, yaml.ScalarNode) and value.value:
-            csl = config.inside(ms.root, value.value, "CSL style")
+            csl = config.inside(ms.root, value.value, "CSL style", snapshot=snapshot)
     return replace(ms, bibliography=bib, csl=csl)
 
 
@@ -575,7 +575,7 @@ def _bib_spans(rel: str, lines: list[str]) -> list[tuple[int, int, str | None]]:
     """(first, last, key) for each entry of a BibTeX, CSL YAML or CSL JSON file, 0-based.
     Entries that share a line (compact CSL JSON) each get their own key but the same
     line range, since source ranges are whole lines."""
-    if rel.endswith(".bib"):
+    if rel.endswith((".bib", ".bibtex", ".biblatex")):
         starts = [(i, m.group(2)) for i, line in enumerate(lines)
                   if (m := BIB_KEY.match(line)) and m.group(1).lower() not in ("comment", "string", "preamble")]
         ends = [s for s, _ in starts[1:]] + [len(lines)]

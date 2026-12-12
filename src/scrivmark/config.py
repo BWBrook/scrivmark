@@ -35,15 +35,21 @@ class Manuscript:
 RESERVED = (".git", ".scrivmark", "reviews")
 
 
-def inside(root: Path, rel, what: str = "Manuscript file") -> str:
+def inside(root: Path, rel, what: str = "Manuscript file", *, snapshot: bool = False) -> str:
     """`rel` as a path inside the repository, or an error. Sources are edited
     on the review branch and recorded from git, so a file outside it (by path
     or through a symlink) would be changed with no record of the change."""
-    if not isinstance(rel, str) or not rel.strip():
+    if not isinstance(rel, str) or not rel.strip() or "\0" in rel:
         raise ScrivError(f"{what} {rel!r} in {CONFIG} is not a file path.")
     p = Path(rel)
-    if p.is_absolute() or ".." in p.parts:
+    if not p.parts or p.is_absolute() or ".." in p.parts:
         raise ScrivError(f"{what} {rel!r} must be a path inside the repository, so its edits are recorded.")
+    if p.parts[0] in RESERVED or p == Path(CONFIG):
+        raise ScrivError(f"{what} {rel!r} is one of scrivmark's own files.")
+    if snapshot:
+        # The version reader checks entries against Git. Resolving a path
+        # here would let a later checkout change what a past reader saw.
+        return p.as_posix()
     base = root.resolve()
     full = (root / p).resolve()
     if base not in full.parents:
@@ -64,7 +70,7 @@ def load(root: Path) -> Manuscript:
         raise ScrivError(f"{CONFIG} must be UTF-8 text.") from e
 
 
-def load_text(root: Path, text: str) -> Manuscript:
+def load_text(root: Path, text: str, *, snapshot: bool = False) -> Manuscript:
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
@@ -81,9 +87,9 @@ def load_text(root: Path, text: str) -> Manuscript:
     bib = [bib] if isinstance(bib, str) else bib
     if not isinstance(files, list) or not isinstance(bib, list):
         raise ScrivError(f"{CONFIG}: files and bibliography must be lists of paths.")
-    files = [inside(root, f) for f in files]
-    bib = [inside(root, b, "Bibliography") for b in bib]
-    csl = inside(root, m["csl"], "CSL style") if m.get("csl") else None
+    files = [inside(root, f, snapshot=snapshot) for f in files]
+    bib = [inside(root, b, "Bibliography", snapshot=snapshot) for b in bib]
+    csl = inside(root, m["csl"], "CSL style", snapshot=snapshot) if m.get("csl") else None
     port = data.get("viewer", {}).get("port")
     if port is not None and (type(port) is not int or not 1 <= port <= 65535):
         raise ScrivError(f"{CONFIG} needs a viewer port between 1 and 65535.")

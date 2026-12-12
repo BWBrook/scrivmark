@@ -201,10 +201,14 @@ def new_id(prefix: str) -> str:
     return f"{prefix}-{secrets.token_hex(4)}"
 
 
-def path(root: Path, round_id: str) -> Path:
+def relative_path(round_id: str) -> str:
     if not isinstance(round_id, str) or round_id in ("", ".", "..") or Path(round_id).name != round_id or "\0" in round_id:
         raise ScrivError("Choose a round ID from this project's review history.")
-    target = root / REVIEWS / f"{round_id}.json"
+    return f"{REVIEWS}/{round_id}.json"
+
+
+def path(root: Path, round_id: str) -> Path:
+    target = root / relative_path(round_id)
     if target.is_symlink() or target.parent.is_symlink():
         raise ScrivError("A review record must be a regular file in this repository.")
     return target
@@ -214,6 +218,8 @@ _validator = jsonschema.validators.validator_for(SCHEMA)(SCHEMA)
 
 
 def validate(rec: dict) -> dict:
+    if isinstance(rec, dict) and "scrivmark" in rec and rec["scrivmark"] != 1:
+        raise ScrivError("Unsupported review record version. Use a compatible Scrivmark version before editing.")
     try:
         _validator.validate(rec)
     except jsonschema.ValidationError as e:

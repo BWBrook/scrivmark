@@ -10,7 +10,15 @@ scrivmark skill --install
 then restart any running viewer. `scrivmark doctor` says when a newer release
 is out, and `scrivmark --version` shows which one you have.
 
-## Unreleased
+## 0.14.0rc1 (12 December 2026, release candidate)
+
+- Follow a scientific question through a reply in **Practice tutorial**.
+  Play both roles and dismiss a prewritten sample answer. The handover
+  preview identifies the recipient and the dismissed answers in the record.
+- Use this version on both sides of a round that links evidence. Version 1
+  records now support optional evidence, question origins, decision history
+  and closure source fields. Earlier saved rounds need no conversion.
+  When the closure source cannot be established, Scrivmark says so.
 
 - Reopen a handover or closure without changing branches. Download the full
   record or preview only selected shared points and evidence for an offline

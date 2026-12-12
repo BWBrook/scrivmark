@@ -32,10 +32,17 @@ jobs:
           python3 - <<'PY'
           import glob, zipfile
           names = set(zipfile.ZipFile(glob.glob("dist/*.whl")[0]).namelist())
-          need = ["static/app.js", "static/app.css", "static/index.html", "assets/scrivmark.lua", "assets/latex.lua",
+          need = ["static/app.js", "static/app.css", "static/index.html", "static/exchange.js", "static/evidence.js",
+                  "static/reading.js", "static/response.js", "static/read.js", "static/read.html", "tutorial/TUTORIAL.md",
+                  "tutorial/figures/burrows.svg", "assets/scrivmark.lua", "assets/latex.lua",
                   "assets/citations.lua", "assets/citecache.lua", "assets/template.html", "tutorial/paper.md",
                   "skill/SKILL.md"]
           missing = [n for n in need if f"scrivmark/{n}" not in names]
           assert not missing, f"wheel lacks {missing}"
           print("wheel has all", len(need), "resources")
           PY
+      - name: Review with an isolated install
+        run: |
+          uv venv --python .venv/bin/python "$RUNNER_TEMP/scrivmark-wheel"
+          uv pip install --python "$RUNNER_TEMP/scrivmark-wheel/bin/python" dist/*.whl
+          uv run --locked python tests/smoke_wheel.py "$RUNNER_TEMP/scrivmark-wheel/bin/scrivmark"
