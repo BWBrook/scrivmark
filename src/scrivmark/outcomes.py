@@ -214,10 +214,12 @@ def _threads(rv, prior, result, new):
         prev = previous.get(t["id"], {})
         old_messages = {m["id"]: m for m in prev.get("messages", [])}
         messages = [{"new": m != old_messages.get(m["id"]),
-                     **{k: m[k] for k in ("id", "body", "by", "agent", "at") if k in m}} for m in t["messages"]]
+                     **{k: m[k] for k in ("id", "body", "by", "agent", "drafted_by", "at") if k in m}} for m in t["messages"]]
         entry = {"id": t["id"], "status": t["status"], "file": a["file"], "quote": a["exact"],
                  "new": any(t.get(k) != prev.get(k) for k in ("messages", "status", "resolved_by", "links")),
                  "messages": messages, "placement": point.get("how", "unplaced")}
+        if t.get("carried_from"):
+            entry["carried_from"] = t["carried_from"]
         if t.get("links"):
             entry["links"] = []
             recorded = {v["id"]: v for v in prev.get("links", [])}

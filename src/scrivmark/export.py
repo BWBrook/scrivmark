@@ -5,6 +5,7 @@ state (where a comment now sits, whether a change is still pending) is read
 from the working tree only when the round's own branch is checked out;
 otherwise the recorded anchors and decisions are used."""
 
+import json
 import re
 import shutil
 import subprocess
@@ -24,7 +25,7 @@ def esc(text: str) -> str:
     """Single-line text made safe for Markdown: whitespace collapsed, markup escaped."""
     t = re.sub(r"\s+", " ", text or "").strip()
     t = re.sub(r"([\\`*_\[\]<>|#~$^&!@])", r"\\\1", t)
-    return re.sub(r"^([-+]|\d+\.)", lambda m: m.group(1)[:-1] + "\\" + m.group(1)[-1], t)
+    return re.sub(r"^([-+]|\d+\.)(?=\s|$)", lambda m: m.group(1)[:-1] + "\\" + m.group(1)[-1], t)
 
 
 def _short(text: str, n: int) -> str:
@@ -98,6 +99,11 @@ def _thread_blocks(rv: Review, live: bool) -> list[tuple[tuple, list[str]]]:
         head = f"### {esc(a['file'])}{f':{n}' if n else ''} · {t['status']}" + (" · lost its place" if lost else "")
         passage = a.get("removed") or a["exact"]
         lines = [head, ""]
+        if origin := t.get("carried_from"):
+            lines += [f"Carried from {esc(origin['round'])} · {esc(origin['thread'])} at `{origin['revision']}`.", ""]
+        for link in t.get("links", []):
+            lines += [f"- {esc(link['kind'])} · {esc(link['label'])} · {esc(link['file'])}:{link['line']} "
+                      f"at `{link['revision']}` · {_who(link)}", ""]
         if lost:
             why = "; its passage is ambiguous" if where.get("why") == "ambiguous" else ""
             lines += [f"*The comment lost its place in the text{why}. It was made on:*", ""]
@@ -113,6 +119,112 @@ def _thread_blocks(rv: Review, live: bool) -> list[tuple[tuple, list[str]]]:
             lines += ["", f"*Resolved by {_who(t['resolved_by'])}, {_day(t['resolved_by']['at'])}.*"]
         blocks.append(((order.get(a["file"], len(order)), pos), lines))
     return sorted(blocks, key=lambda b: b[0])
+
+
+
+def archived(root: Path, rid: str) -> Review:
+    """A closed record committed on this branch, using only saved source metadata."""
+    from . import config, exchange, record, rounds
+
+    rel = record.path(root, rid).relative_to(root).as_posix()
+    raw = gitutil.show(root, "HEAD", rel)
+    if not raw:
+        raise ScrivError("No saved round with that ID on this branch.")
+    try:
+        rec = record.validate(json.loads(raw))
+    except ValueError:
+        raise ScrivError("This round's saved record is unreadable.") from None
+    rnd = rec["round"]
+    if rnd["id"] != rid or rnd["status"] != "closed":
+        raise ScrivError("Choose a closed round on this branch.")
+    receipt = rounds.closure_status(root, rec)
+    ref = receipt["closed_source"] if receipt["closed_commit"] else rnd.get("returned") or rnd["base"]
+    try:
+        ms = exchange.manifest(root, ref)
+    except (ScrivError, OSError, ValueError):
+        ms = config.Manuscript(root, [], title="Manuscript (saved manifest unavailable)")
+    return Review(root, rec, ms)
+
+
+def _snapshots(rv: Review, live: bool) -> list[str]:
+    """Add a source reading of the return, latest response and closure. Never infer a missing one."""
+    from . import exchange, previews, review, rounds
+
+    rnd = rv.rec["round"]
+    n = len(review.handovers(rv.rec))
+    sections = ["## Saved versions", ""]
+    if live:
+        sections += ["The decision list and discussions include work on this computer. "
+                     "The versions below contain only material already saved in Git.", ""]
+    if rv.status == "closed":
+        receipt = rounds.closure_status(rv.root, rv.rec)
+        basis = " (as last fetched)" if receipt.get("basis") == "last_fetched" else ""
+        sections += [f"**Publication** · {receipt['label']}{basis}", ""]
+        if receipt["merge_commit"]:
+            sections += [f"Merge `{receipt['merge_commit']}` · {len(receipt['merge_paths'])} changed paths since closure. "
+                         f"The target has {len(receipt['later_paths'])} further changed paths since that merge.", ""]
+        if not receipt["closed_commit"]:
+            sections += ["Closure source unverified. The final wording cannot be established from this history.", ""]
+    else:
+        sections += ["The round has not closed. No final publication is recorded.", ""]
+    if not n:
+        return sections
+    points = [("As proposed", 1)]
+    if n >= 2:
+        points.append(("As received", n - n % 2))
+    if rv.status == "closed" and receipt["closed_commit"]:
+        points.append(("At closure", None))
+    for label, turn in points:
+        sections += [f"### {label}" + (f" · handover {turn}" if turn else ""), ""]
+        try:
+            view = previews.closure(rv) if turn is None else exchange.read(rv, turn)
+        except (ScrivError, ValueError, OSError) as e:
+            sections += [f"Saved comparison unavailable. {esc(str(e))}", ""]
+            continue
+        sections += [f"`{view['from']['commit']}` → `{view['to']['commit']}`", ""]
+        for problem in dict.fromkeys(view["coverage"]["issues"]):
+            sections += [f"- {esc(problem)}"]
+        if view["coverage"]["issues"]:
+            sections.append("")
+        if view["coverage"]["decisions"] == "paired":
+            for c in view["decisions"]:
+                wording = c.get("received")
+                actual = ("file identity" if c["type"] == "file" else "placement uncertain" if wording is None
+                          else esc(wording) or "(deleted)")
+                sections.append(f"- **{esc(c['id'])}** · {esc(c['decision'])} · {esc(c['outcome'])} · {actual}")
+            for t in view["threads"]:
+                placement = esc(t["received"]) or "(empty)" if "received" in t else "placement uncertain"
+                sections.append(f"- **{esc(t['id'])}** · {esc(t['status'])} · {placement}")
+                for link in t.get("links", []):
+                    sections.append(f"  - {esc(link['kind'])} · {esc(link['label'])} · {esc(link['state'])}")
+        for item in view["items"]:
+            if item["kind"] == "file":
+                sections.append(f"- {esc(item['file'])} · file or structural change. Source bytes omitted.")
+            elif not item["decisions"]:
+                sections.append(f"- {esc(item['file'])}:{item['line']} · {esc(item['before']) or '(inserted)'} → "
+                                f"{esc(item['after']) or '(deleted)'}")
+        if not (view["items"] or view["decisions"] or view["threads"]):
+            sections += ["No passage or file changes in this interval."]
+        sections.append("")
+    if n < 2:
+        sections += ["No separate author response was handed back.", ""]
+    return sections
+
+
+def _history(cs: list[dict]) -> list[str]:
+    lines = []
+    for c in cs:
+        cid = esc(c["id"])
+        if len(c.get("because") or "") > CELL:
+            lines += [f"- **{cid}** · {_who(c)} · {esc(c['because'])}"]
+        for key, why in (("contested", "contested"), ("invalidated", "reopened after integration")):
+            for event in c.get(key, []):
+                was = event["was"]
+                old = f"{esc(was.get('decision'))} by {_who(was)} · {esc(was.get('because'))}"
+                actor = (f"by {_who(event)} · {esc(event.get('because'))}" if key == "contested"
+                         else f"at `{event['integrated']}`")
+                lines.append(f"- **{cid}** · {old} · {why} {actor}")
+    return ["### Reasons and earlier decisions", "", *lines, ""] if lines else []
 
 
 def markdown(rv: Review) -> str:
@@ -155,6 +267,7 @@ def markdown(rv: Review) -> str:
             out.append("No tracked changes.")
         out.append("")
 
+    out += _history(cs) + _snapshots(rv, live)
     out += [f"## Comment threads ({len(rec['threads'])})", ""]
     if rec["threads"]:
         for _, lines in _thread_blocks(rv, live):
@@ -174,8 +287,8 @@ def markdown(rv: Review) -> str:
             out += ["", "**Answer**", ""] + _quote(a["answer"]) + [""]
 
     pending = [c["id"] for c in cs if not c["decision"] and (change_status(rv, c) == "pending" if live else True)]
-    pending = pending if rv.status in ("returned", "responded") else []
-    open_threads = [t["id"] for t in rec["threads"] if t["status"] == "open"] if rv.status != "closed" else []
+    pending = pending if rv.status != "open" else []
+    open_threads = [t["id"] for t in rec["threads"] if t["status"] == "open"]
     left = [d["id"] for d in drafts(rv)] if rv.status == "open" and live else []
     out += ["## Outstanding", ""]
     todo = []

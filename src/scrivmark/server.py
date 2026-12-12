@@ -30,7 +30,7 @@ from . import compare, config, figures, gitutil, hub, latex, record, render, rev
 from .blocks import guarded_segments, line_of
 from .errors import Conflict, ScrivError, StaleRevision
 from .selection import PLACEHOLDER, _plain, map_selection, details
-from .state import atomic_write, local_dir, read_json, revision, revision_of
+from .state import LOCAL, atomic_write, local_dir, read_json, revision, revision_of
 
 STATIC = files("scrivmark") / "static"
 COOKIE = "scrivmark"
@@ -418,7 +418,7 @@ def _esc(s: str) -> str:
 
 
 def viewer_file(root: Path) -> Path:
-    return local_dir(root) / "viewer.json"
+    return root / LOCAL / "_" / "viewer.json"
 
 
 def project_url(path: Path) -> str:
@@ -554,6 +554,7 @@ def _routes(viewer: Viewer) -> Starlette:
             "app.js": "text/javascript; charset=utf-8",
             "exchange.js": "text/javascript; charset=utf-8",
             "evidence.js": "text/javascript; charset=utf-8",
+            "response.js": "text/javascript; charset=utf-8",
             "app.css": "text/css; charset=utf-8",
             "read.js": "text/javascript; charset=utf-8",
             "reading.js": "text/javascript; charset=utf-8",
@@ -606,13 +607,61 @@ def _routes(viewer: Viewer) -> Starlette:
             return Response(figures.placeholder(reason), media_type="image/svg+xml", headers=headers)
         return FileResponse(out, media_type="image/svg+xml", headers=headers)
 
+    def saved(params):
+        from . import export
+        if params.get("archive") in ("1", True):
+            return export.archived(viewer.need_root(), params.get("round"))
+        rv = viewer.need()
+        if params.get("round", rv.id) != rv.id:
+            raise StaleRevision("The active round changed. Refresh the page.")
+        return rv
+
     def summary(request: Request, b: dict):
         from . import export
+        from urllib.parse import quote
+
+        rv = saved(request.query_params)
+        name = "scrivmark-" + quote(rv.id)
+        if request.query_params.get("format") == "md":
+            return Response(export.markdown(rv), media_type="text/plain", headers={
+                "Content-Disposition": f'attachment; filename="{name}.md"'})
+        return HTMLResponse(export.html(rv), headers={
+            "Content-Disposition": f'attachment; filename="{name}.html"',
+            "Content-Security-Policy": "sandbox; script-src 'none'"})
+
+    def record_view(request: Request, b: dict):
+        from . import response
+
+        q = request.query_params
+        try:
+            turn = int(q["turn"]) if "turn" in q else None
+        except ValueError:
+            raise ScrivError("Choose a saved handover.") from None
+        return JSONResponse(response.overview(saved(q), turn))
+
+    def extract(request: Request, b: dict):
+        from . import response
+
+        if b.get("turn") is not None and type(b["turn"]) is not int:
+            raise ScrivError("Choose a saved handover.")
+        selected = response.Response(saved(b), b.get("turn"))
+        if selected.key != b.get("selection"):
+            raise StaleRevision("This is a different version. Open its record again.")
+        return JSONResponse(selected.render(b.get("points"), b.get("evidence", []), b.get("pictures"),
+                                            compact=b.get("compact") is True))
+
+    def carry(request: Request, b: dict):
+        from . import response
 
         rv = viewer.need()
-        return HTMLResponse(export.html(rv), headers={
-            "Content-Disposition": f'attachment; filename="scrivmark-{rv.id}.html"',
-            "Content-Security-Policy": "sandbox; script-src 'none'"})
+        if not b.get("rev") or b["rev"] != rv.rev() or rv.id != b.get("round"):
+            raise StaleRevision("Open the current round and check placement again.")
+        confirmation = b.get("confirmation") if request.url.path.endswith("/carry") else None
+        if request.url.path.endswith("/carry") and not confirmation:
+            raise ScrivError("Check the placement before creating a thread.")
+        return JSONResponse(response.carry(rv, b.get("source"), b.get("thread"), file=b.get("file"),
+                                           quote=b.get("quote"), body=b.get("body"), expect=b["rev"],
+                                           confirmation=confirmation))
 
     def close_retry(rows):
         return next((r["id"] for r in rows if r["where"] == "this branch" and r["status"] == "closed"
@@ -838,9 +887,7 @@ def _routes(viewer: Viewer) -> Starlette:
         from . import exchange
 
         q = request.query_params
-        rv = viewer.need()
-        if q.get("round", rv.id) != rv.id:
-            raise StaleRevision("The active round changed. Refresh the page.")
+        rv = saved(q)
         try:
             turn = int(q["turn"]) if "turn" in q else None
             since = int(q["since"]) if "since" in q else None
@@ -852,6 +899,8 @@ def _routes(viewer: Viewer) -> Starlette:
         else:
             result = exchange.read(rv, turn, since)
         viewer.remember_versions(result["from"]["commit"], result["to"]["commit"])
+        if "archive" in q and ("placement" in q or "item" in q):
+            raise ScrivError("Open a saved version to read it without live placement.")
         if "item" in q:
             return JSONResponse(exchange.focused(rv, result, q["item"]))
         if "placement" in q:
@@ -1071,8 +1120,21 @@ def _routes(viewer: Viewer) -> Starlette:
     def linked(request: Request, b: dict):
         from . import links
 
-        rv = viewer.need()
+        rv = saved(b)
         ref = b.get("ref")
+        if b.get("saved"):
+            from . import outcomes, exchange
+            turn = b.get("turn")
+            if turn is not None:
+                if type(turn) is not int or turn < 1:
+                    raise ScrivError("Choose a saved handover.")
+                point = exchange.endpoint(rv.rec, turn)
+                if point["commit"] != ref:
+                    raise StaleRevision("Reopen that handover.")
+                rec = outcomes.at(rv, gitutil.rev(rv.root, "HEAD"), point)
+                rv = review.Review(rv.root, rec, rv.ms)
+            elif rv.status != "closed" or ref != rv.rec["round"].get("closed_source"):
+                raise ScrivError("Open the saved record again.")
         if ref:
             with viewer.lock:
                 if (rv.root, ref) not in viewer.evidence_refs:
@@ -1249,6 +1311,10 @@ def _routes(viewer: Viewer) -> Starlette:
         Route("/api/compare/import", guard(compare_import, True), methods=["POST"]),
         Route("/api/preflight", guard(preflight)),
         Route("/api/summary", guard(summary)),
+        Route("/api/record", guard(record_view)),
+        Route("/api/extract", guard(extract), methods=["POST"]),
+        Route("/api/placement", guard(carry), methods=["POST"]),
+        Route("/api/carry", guard(carry, True), methods=["POST"]),
         Route("/api/events", guard(events)),
         Route("/api/round/start", guard(round_start, True), methods=["POST"]),
         Route("/api/round/open", guard(round_open, True), methods=["POST"]),

@@ -12,6 +12,10 @@ is out, and `scrivmark --version` shows which one you have.
 
 ## Unreleased
 
+- Reopen a handover or closure without changing branches. Download the full
+  record or preview only selected shared points and evidence for an offline
+  reader. Carry an earlier question to a checked passage in a new round.
+
 - Attach evidence to a discussion and trace the original across clones.
   A changed source can bring a resolved question back into view. Inspect
   one item with `exchange --item ID --json`, a source with `evidence` or local

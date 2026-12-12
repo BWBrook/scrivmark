@@ -7,7 +7,7 @@ const Exchange = (() => {
   let ticket = 0, data = null, selected = 0, clean = false, query = "";
   let rows = [], all = false, folded = [], openedAt = "";
   const changes = () => rows;
-  const live = () => !readonly() && !data.preview && !$("#preflightbox").open &&
+  const live = () => !readonly() && !data.preview && !data.saved && !$("#preflightbox").open &&
     data.to.turn === data.turns && data.from.turn === data.turns - 1 && openedAt === S.st.rev;
   const foldedOutcome = c => c.decision === "accepted" && ["exact","unchanged_passage"].includes(c.outcome);
 
@@ -203,7 +203,9 @@ const Exchange = (() => {
       el("p", {class:"muted"}, "“", t.quote, "”", t.received != null && t.received !== t.quote ?
         " → " + (t.received || "Deleted") : ""),
       ...t.messages.map(m => el("p", {}, m.new ? newTag() : null, el("strong", {}, byline(m.by,m.agent)), " · ", m.body)),
-      ...Evidence.linked(t, data.to.commit, true),
+      t.carried_from ? el("p", {class:"muted small"}, "Carried from " + t.carried_from.round + " · " + t.carried_from.thread) : null,
+      ...Evidence.linked(t, data.to.commit, true, data.preview ? {} :
+        {round:data.round, saved:true, archive:!!data.archive, turn:data.to.turn}),
       live() && current ? el("button", {onclick:() => discuss(t)}, "Open discussion") : null);
   }
 
@@ -304,6 +306,25 @@ const Exchange = (() => {
     }
   }
 
+  async function saved(params) {
+    const my = ++ticket;
+    data = null; progress = null;
+    title.textContent = "Saved handover";
+    body.replaceChildren(el("p", {class:"ex-pad"}, "Reading the saved versions…"));
+    if (!box.open) box.showModal();
+    try {
+      const qs = new URLSearchParams(params);
+      const result = await api("/api/exchange?" + qs, undefined, "Reading saved versions…");
+      if (my !== ticket || !box.open) return;
+      data = {...result, saved:true, archive:!!params.archive,
+              title:(result.title || "Handover " + result.to.turn) + " · " + result.round};
+      query = qs; all = false; clean = false; selected = 0; prepare();
+      drawPanel();
+    } catch(e) {
+      if (my === ticket) body.replaceChildren(el("p", {class:"ex-pad dlg-warn", role:"alert"}, e.message));
+    }
+  }
+
   async function preview(qs, pf, option) {
     const my = ++ticket;
     data = null;
@@ -363,9 +384,9 @@ const Exchange = (() => {
   }
 
   function toolbar() {
-    if (data.preview || data.closure) {
+    if (data.preview || data.closure || data.saved) {
       return el("div", {class:"ex-tools"},
-        el("strong", {}, data.preview ? "Preview" : data.closure.label),
+        el("strong", {}, data.preview ? "Preview" : data.closure?.label || "Saved · read only"),
         el("span", {class:"muted small"}, data.from.commit.slice(0,8) + " → " +
           (data.to.tree ? "proposed tree " : "") + data.to.commit.slice(0,8)),
         el("span", {class:"muted small"},summary(data)),
@@ -394,7 +415,7 @@ const Exchange = (() => {
     const list = changes();
     title.textContent = data.title || (data.to.turn === data.turns && data.from.turn === data.turns - 1
       ? label(S.st) : "Compare handovers");
-    box.querySelector("[data-close]").textContent = $("#preflightbox").open ? "Back to checks" : "Back to review";
+    box.querySelector("[data-close]").textContent = data.saved ? "Back to record" : $("#preflightbox").open ? "Back to checks" : "Back to review";
     const nav = el("nav", { class:"ex-list", "aria-label":"Changed passages and files" });
     list.forEach((item,i) => {
       const change = item.label || (item.kind === "file" ? item.file : short(item.before,42) + " → " + short(item.after,42));
@@ -483,7 +504,7 @@ const Exchange = (() => {
         S.compose["response:" + item.id] ? "Finish question" : "Ask about this"), container);
     }
     detail.append(Evidence.exchange(item, path, data));
-    if (!data.preview && !data.closure) {
+    if (!data.preview && !data.closure && !data.saved) {
       const command = "scrivmark exchange --turn " + data.to.turn + " --since " + data.from.turn + " --item " + item.id + " --json";
       const copy = el("button", {class:"small", title:"Copy only the command. Run it in this project.", onclick:async () => {
         try {
@@ -517,5 +538,5 @@ const Exchange = (() => {
     if (e.key === "j" || e.key === "k") { e.preventDefault(); choose(selected + (e.key === "j" ? 1 : -1)); }
   });
   box.addEventListener("close", () => { ticket++; data = null; progress = null; body.replaceChildren(); });
-  return { button, open, preview, summary, close: () => { if (box.open) box.close(); } };
+  return { button, open, saved, preview, summary, close: () => { if (box.open) box.close(); } };
 })();

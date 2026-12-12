@@ -815,6 +815,7 @@ function threadCard(t) {
     t.new ? newTag() : null,
     orphan ? el("div", { class: "warn" }, lostWhy(t)) : null,
     quoteLine(t),
+    t.carried_from ? RecordView.button(t.carried_from.round, true, "Carried from " + t.carried_from.round + " · " + t.carried_from.thread) : null,
     ...Evidence.linked(t),
     ...t.messages.map(m => el("div", { class: "msg", "data-m": m.id },
       el("div", { class: "msghead" },
@@ -1951,7 +1952,7 @@ function drawQueue() {
     return;
   }
   const p = pending().length, acc = acceptedLive().length;
-  const bulkBtns = st.round?.returned ? [Exchange.button(st)] : [];
+  const bulkBtns = st.round?.returned ? [Exchange.button(st), RecordView.button(st.round.id, st.mode === "closed")] : [];
   if (canDecide() && p) {
     bulkBtns.push(
       el("button", { class: "primary", onclick: ev => decideAll("accept", p, st.rev, ev.currentTarget) }, `${st.mode === "reviewer" ? "Keep" : "Accept"} all ${p}`),
@@ -2292,6 +2293,8 @@ function renderRoundBox(info) {
         el("span", { class: "r-id" }, r.id),
         el("span", { class: `pill ${r.status}` }, r.status),
         el("span", { class: "r-meta", title: r.where }, r.where),
+        (isCur && cur.returned || r.where === "this branch" && r.status === "closed") ?
+          RecordView.button(r.id, r.status === "closed", "View record") : null,
         isCur ? el("span", { class: "muted small" }, "Current")
           : el("button", { onclick: ev => runRoundAction("/api/round/open", { round: r.id }, ev.currentTarget, "Opening…",
               res => `Opened round ${res.round} (${res.status}).` +
@@ -2337,7 +2340,7 @@ async function runRoundAction(endpoint, payload, btn, busyLabel, successMsg, kee
     await load(true);
     if (keepOpen && roundbox.open) openRoundBox();
     const msg = typeof successMsg === "function" ? successMsg(res) : successMsg;
-    if (msg) notice(msg, 8000);
+    if (msg) notice(msg, 8000, res.closure && res.round ? {label:"Read record", run:() => RecordView.open(res.round, true)} : null);
     return res;
   } catch (e) {
     if (preflightbox.open) {

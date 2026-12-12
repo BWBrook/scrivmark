@@ -136,6 +136,19 @@ You never need to type git or CLI commands during a review:
   **Original**, **Proposed** and **Received** to see which words survived.
   **Ask about this** checks the current passage and adds a comment. **Contest
   decision** makes the choice pending again and restores a rejected proposal.
+- **Record & response.** In **Items**, choose a saved handover. For an
+  earlier round, use **Rounds → View record** on the branch containing it.
+  Reopen the exact changes, see what merged and distinguish later edits.
+  **Full round record** downloads names, history and answered Asks. Keep that
+  file for the team.
+- **Response for a reader.** Select the discussions, proposals or individual
+  changed passages to share. Tick linked evidence separately. Choose **Include
+  picture** for a visible PNG copy of a figure. **Preview response** shows the
+  file before download. Read the HTML offline or edit the Markdown before
+  saving. These are separate files. Review your own wording and images for
+  personal details. Nothing is sent. If a question needs another round,
+  start it, reopen the closed record and choose **Carry this question forward**.
+  Check the passage and the new message before creating the thread.
 - **Recover unsent work.** The browser saves unsent comments, replies and
   source edits by project and round when local storage is available. A stale
   source edit can be copied for recovery. Live updates follow edits made by an
@@ -239,7 +252,9 @@ Private pins, reading marks and position remain in your browser. Run `scrivmark 
 | **Exchange** | `scrivmark exchange --item ID --json` | Bounded passage, discussion, evidence and allowed actions. Use the live `rev` with `--expect` when replying. |
 | **Compare** | `scrivmark compare OLD [NEW]` | Previews a redline between two git refs (e.g. `main..HEAD`) or an offline-edited file (`--html -o diff.html`). |
 | **Compare** | `scrivmark import FILE...` | Import into a new round or use `--into-current`. Supply `--as "Name"` for the collaborator and `--from-ref REF` for a three-way merge. |
-| **Export** | `scrivmark export [ROUND] [--html] [-o FILE]` | Exports a round's changes, comments, and decisions as Markdown or standalone HTML. |
+| **Export** | `scrivmark export [ROUND] [--html] [-o FILE]` | Full record, including names and answered Asks. |
+| **Response** | `scrivmark export [ROUND] --list-points --json` | Choose saved IDs. Repeat `--point ID` and `--evidence ID` in place of `--list-points --json`. Use `--turn N` on both commands for an earlier handover. Figures use captions on the CLI. |
+| **New thread** | `scrivmark carry OLD_ROUND THREAD --json` | Check placement. Supply `--quote` for a changed passage. Repeat with the returned `--confirm` and `--expect` to start a new thread. |
 
 ### Confirm exactly what you previewed
 

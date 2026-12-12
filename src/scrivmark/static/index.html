@@ -52,7 +52,7 @@
   <div class="qhead">
     <b>Items</b>
     <label class="muted small"><input type="checkbox" id="qdone"> Show done</label>
-    <a id="qsummary" class="button" href="/api/summary" download title="Download a summary of this round (changes, comments, decisions) as a web page to keep or share">Summary</a>
+    <a id="qsummary" class="button" href="/api/summary" download title="Full record, including answered Asks. Use Record &amp; response to choose what to share.">Summary</a>
     <button id="qclose" title="Close (q or Esc)">Close</button>
   </div>
   <div id="qstatus" class="muted small" hidden></div>
@@ -149,6 +149,13 @@
   </ul>
   <form method="dialog"><button>Got it</button></form>
 </dialog>
+<dialog id="recordbox" aria-labelledby="record-title">
+  <header class="dlg-head">
+    <h2 id="record-title">Record &amp; response</h2>
+    <button id="record-close" autofocus>Done</button>
+  </header>
+  <div id="record-body"></div>
+</dialog>
 <dialog id="exchangebox" aria-labelledby="ex-title">
   <header class="dlg-head">
     <h2 id="ex-title">Compare handovers</h2>
@@ -159,6 +166,7 @@
 <script src="/static/evidence.js"></script>
 <script src="/static/exchange.js"></script>
 <script src="/static/reading.js"></script>
+<script src="/static/response.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

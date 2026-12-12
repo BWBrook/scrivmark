@@ -419,9 +419,15 @@ Do not edit the files; `close` and `return` refuse while a hand edit is there.
   pending or open, and whether the author branch has moved, without changing
   anything.
 - **Export & compare.**
-  - `scrivmark export [ROUND] [--html] [-o FILE]` writes a readable summary of a
-    round, for archiving or for someone without scrivmark. The JSON record in
-    `reviews/` stays the authoritative one.
+  - `scrivmark export [ROUND] [--html] [-o FILE]` writes the full record,
+    including identities and archived answers. For a reader, first inspect
+    `scrivmark export [ROUND] --list-points --json`. Use `--point ID` and
+    `--evidence ID` for each chosen point and attachment instead of the list
+    options. Keep `--turn N` fixed if reading an earlier handover. Preview on
+    stdout and check privacy before saving. Do not distribute the file.
+  - `scrivmark carry OLD_ROUND THREAD --json` previews an old question at a
+    new anchor. On explicit selection, repeat the checked question and
+    placement with `--expect REV --confirm TOKEN` to open a new discussion.
   - `scrivmark compare OLD [NEW] [--html] [-o FILE] [--json]` previews a redline
     between two git refs (e.g. `main..HEAD`, `HEAD~1`), or between a local
     offline-edited file (`scrivmark compare edited.md [--target paper.md]

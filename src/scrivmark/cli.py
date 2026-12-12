@@ -525,7 +525,7 @@ def exchange_(
     """Inspect actual changes between saved handovers, independent of local edits."""
     from . import exchange
 
-    rv = review.active(_root(), round_id)
+    rv = _saved_review(round_id)
     if closure:
         from . import previews
         if turn is not None or (closure != "closed" and since is not None):
@@ -596,14 +596,65 @@ def close(round_id: Annotated[Optional[str], typer.Argument(help="Round to finis
     _emit(info, as_json, msg)
 
 
+def _saved_review(round_id):
+    from . import export, record
+    root = _root()
+    if round_id and record.load(root, round_id)["round"]["status"] == "closed":
+        return export.archived(root, round_id)
+    return review.active(root, round_id)
+
+
+@app.command("carry")
+def carry_(source: str, thread: str,
+           file: Annotated[Optional[str], typer.Option(help="Current manuscript file.")] = None,
+           quote: Annotated[Optional[str], typer.Option(help="A unique quote in the current manuscript.")] = None,
+           body: Annotated[Optional[str], typer.Option(help="Question for the new discussion.")] = None,
+           by: By = None, expect: Expect = None, confirm: Confirm = None, as_json: Json = False):
+    """Check placement of an earlier question. Add it to this round only with --confirm and --expect."""
+    from . import response
+    result = response.carry(review.active(_root()), source, thread, file=file, quote=quote, body=body,
+                            expect=expect, confirmation=confirm, agent=by)
+    if confirm is not None:
+        human = f"Created {result['id']} from {source} · {thread}."
+    elif result.get("issue"):
+        human = result["issue"] + " Supply --file and --quote."
+    else:
+        human = (f"{result['file']}:{result['line']} · {result['before']}[{result['quote']}]{result['after']}\n"
+                 f"{result['question']}\nTo add this new thread, repeat with --expect {result['rev']} "
+                 f"--confirm {result['confirmation']}")
+    _emit(result, as_json, human)
+
+
 @app.command("export")
 def export_(round_id: Annotated[Optional[str], typer.Argument(help="Round to export, if not checked out.")] = None,
+            list_points: Annotated[bool, typer.Option("--list-points", help="List selectable shared points.")] = False,
+            point: Annotated[Optional[list[str]], typer.Option("--point", help="Include this saved point. Repeat as needed.")] = None,
+            evidence: Annotated[Optional[list[str]], typer.Option("--evidence", help="Include this linked item. Figures use captions.")] = None,
+            turn: Annotated[Optional[int], typer.Option(help="Use this saved handover instead of the latest or closure.")] = None,
+            compact: Annotated[bool, typer.Option("--compact", help="Group simple acceptances in each section.")] = False,
+            as_json: Json = False,
             html: Annotated[bool, typer.Option("--html", help="Standalone HTML instead of Markdown.")] = False,
             output: Annotated[Optional[Path], typer.Option("-o", "--output", help="Write to this file, not stdout.")] = None):
-    """Write a readable summary of a round: changes, comments, decisions."""
-    from . import export
-    rv = review.active(_root(), round_id)
-    text = export.html(rv) if html else export.markdown(rv)
+    """Export the full round record (includes answered Asks) or explicitly selected shared points."""
+    from . import export, response
+    rv = _saved_review(round_id)
+    if list_points:
+        if output or point or evidence or html or compact:
+            raise ScrivError("Use --list-points alone or with --turn.")
+        data = response.overview(rv, turn)
+        _emit(data, as_json, "\n".join([data.get("issue") or data.get("label", ""),
+            *(f"{p['id']} · {p['where']} · {p['title']}" +
+              "".join(f"\n  {a['id']} · {a['kind']} · {a['label']}" for a in p["evidence"]) for p in data["points"])]))
+        return
+    if as_json:
+        raise ScrivError("Use --json with --list-points.")
+    if point:
+        result = response.Response(rv, turn).render(point, evidence or [], compact=compact)
+        text = result["html" if html else "markdown"]
+    elif evidence or compact or turn is not None:
+        raise ScrivError("Select shared points with --point ID first.")
+    else:
+        text = export.html(rv) if html else export.markdown(rv)
     if output:
         output.write_text(text)
         typer.echo(f"Wrote {output}", err=True)

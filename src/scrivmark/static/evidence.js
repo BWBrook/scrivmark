@@ -324,7 +324,7 @@ const Evidence = (() => {
     return attach;
   }
 
-  function linked(thread, ref = null, readonlyLink = false) {
+  function linked(thread, ref = null, readonlyLink = false, version = {}) {
     const box = $("#linkbox");
     return (thread.links || []).map(link => {
       const state = link.revision === "working" && link.state === "unchanged" ? "Unsent" :
@@ -337,7 +337,7 @@ const Evidence = (() => {
         $("#link-title").textContent = link.label;
         box.showModal();
         try {
-          const pair = await api("/api/linked", {ref, key:S.key, thread:thread.id, link:link.id}, "Checking evidence…");
+          const pair = await api("/api/linked", {...version, ref, key:S.key, thread:thread.id, link:link.id}, "Checking evidence…");
           if (!holder.isConnected) return;
           const saved = pair.original ? card(pair.original, "As attached") :
             el("p", {class:"dlg-warn"}, link.revision === "working" ?
