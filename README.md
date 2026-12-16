@@ -51,6 +51,31 @@ That's the last terminal command you need for day-to-day reviewing:
 > `~/.gemini/config`). Run `scrivmark doctor` anytime to check your setup and
 > check for newer releases.
 
+### Check figure placement before commenting
+
+Scrivmark displays Markdown files in the reading order in `scrivmark.toml`.
+For example, with this setup, a final `## References` in `article.md` appears
+**before** the figures. A project-specific `<div id="figures"></div>` cannot
+place them. The generated bibliography can then add a second References heading.
+
+```toml
+[manuscript]
+files = ["text/article.md", "text/figures.md"]
+bibliography = ["references/refs.yaml"]
+```
+
+In a review copy, put each display block, such as
+`![Trial counts](counts.svg){#fig-counts}`, near its `@fig-counts` callout.
+Keep the image path relative to its new file. List each source once and omit
+`text/figures.md` if all its figures moved. Keep the bibliography and any
+manual list. Remove the source heading only if redundant.
+
+Hub setup and `scrivmark doctor` look for an empty References heading followed
+by a labelled figure in a later file and a citation matching the bibliography.
+They skip a full render, so a custom citation style can change the outcome.
+Check **§ → Source coverage** in the viewer for the rendered result and source
+lines. The advisory changes no files and never blocks a round.
+
 ---
 
 ## How a review round works (in the browser)

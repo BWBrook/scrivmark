@@ -11,7 +11,7 @@ import json
 import re
 import secrets
 import shutil
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from html import escape, unescape
 from html.parser import HTMLParser
@@ -22,9 +22,10 @@ from urllib.parse import unquote, urlsplit
 
 import yaml
 
-from . import config, figures, gitutil, latex, sanitize
+from . import blocks, config, figures, gitutil, latex, sanitize
 from .blocks import HIDDEN, LATEX_LUA, PANDOC_FROM, fence_for, guarded_segments, line_of, pandoc_json, run_pandoc
 from .config import Manuscript
+from .errors import ScrivError
 from .textdiff import Op, Unit, align
 
 ASSETS = files("scrivmark") / "assets"
@@ -337,6 +338,104 @@ def _texts(root, ms, overrides):
     return sources
 
 
+@dataclass(frozen=True)
+class _Layout:
+    file: str
+    line: int
+    figure_file: str
+    figure_line: int
+    label: str
+    placeholder: str | None
+
+    @property
+    def message(self) -> str:
+        slot = f"The project's #figures placeholder ({self.placeholder})" if self.placeholder else "Project-specific placeholders"
+        return (f"Files appear in reading order. The figure at {self.figure_file}:{self.figure_line} follows References. "
+                f"{slot} cannot move it. The generated bibliography can add a second References heading. "
+                "In a review copy, put figures and captions near their callouts. Remove the source heading only if redundant.")
+
+
+def _multi_markdown(ms: Manuscript) -> bool:
+    return len(ms.files) > 1 and all(f.lower().endswith(config.PROSE) for f in ms.files)
+
+
+def _layout_candidate(texts: dict[str, str | None]) -> _Layout | None:
+    """An empty References heading followed by a figure in a later file.
+
+    Use source blocks for line numbers. Any intervening body (including a
+    manual reference list in the next file) ends the candidate.
+    """
+    heading = placeholder = None
+    for rel, text in texts.items():
+        if not text or (not heading and "references" not in text.lower()):
+            continue
+        if not heading:
+            placeholder = None
+        lines = text.splitlines()
+        for start, end, kind in blocks.scan(text):
+            if kind in ("yaml", "comment"):
+                continue
+            if kind not in ("heading", "para"):
+                heading = None
+                continue
+            body = "\n".join(lines[start:end]).rstrip()
+            if re.fullmatch(r""" {0,3}<div\s+id=["']figures["']\s*>\s*</div>""", body, re.I):
+                placeholder = f"{rel}:{start + 1}"
+                continue
+            if heading and rel != heading[0]:
+                if re.fullmatch(r" {0,3}#{1,6}\s+Figures?", body, re.I):
+                    continue
+                label = re.search(r"(?:\)|\])\{#(fig-[^\s}]+)[^}]*\}$", body)
+                if label and re.match(r" {0,3}!\[", body):
+                    return _Layout(*heading, rel, start + 1, label[1], placeholder)
+            heading = None
+            if (re.fullmatch(r" {0,3}#{1,6}\s+References\s*#*\s*(?:\{[^}]*\})?", body, re.I)
+                    or re.fullmatch(r" {0,3}References[ \t]*\n {0,3}(?:=+|-+)", body, re.I)):
+                heading = rel, start + 1
+    return None
+
+
+def layout_note(ms: Manuscript) -> str | None:
+    """Read-only setup check. Only parse plausible layouts, never run the render
+    filters or citeproc (which create and prune caches in the review directory).
+    """
+    if not _multi_markdown(ms):
+        return None
+    try:
+        texts = _texts(ms.root, ms, None)
+        if None in texts.values() or not (item := _layout_candidate(texts)):
+            return None
+        ms = dependencies(ms, texts[ms.files[0]])
+        keys = bib_entries(ms.root, ms)
+        if not keys:
+            return None
+        doc = pandoc_json("\n\n".join(texts.values()))
+    except (OSError, UnicodeError, RuntimeError, ScrivError):
+        return None  # Optional advice must not block setup or mask a missing dependency.
+    if doc["meta"].get("suppress-bibliography", {}).get("c") or not any(
+            b["t"] == "Figure" and b["c"][0][0] == item.label for b in doc["blocks"]):
+        return None
+
+    def nodes(obj):
+        if isinstance(obj, dict):
+            yield obj
+            obj = obj.values()
+        elif not isinstance(obj, list):
+            return
+        for value in obj:
+            yield from nodes(value)
+
+    cited = False
+    for node in nodes(doc["blocks"]):
+        if node.get("t") == "Div" and node["c"][0][0] == "refs":
+            return None  # An explicit bibliography slot controls placement.
+        if node.get("citationId") in keys:
+            cited = True
+    if cited:
+        return f"{item.file}:{item.line} · {item.message}"
+    return None
+
+
 def manuscript_markdown(root: Path, ms: Manuscript, nonce: str, base: str | None = None,
                         pending: dict[str, Pending] | None = None,
                         overrides: dict[str, str | None] | None = None,
@@ -462,6 +561,8 @@ class _Coverage(HTMLParser):
         self.old = False
         self.paths = None
         self.texts, self.split = texts, {}
+        self.layout = _layout_candidate(texts) if _multi_markdown(ms) else None
+        self.saw_figure = False
 
     def lines(self, rel):
         if rel not in self.split:
@@ -487,6 +588,15 @@ class _Coverage(HTMLParser):
                 self.sources[rel]["blocks"] += 1
                 self.block = {"file": rel, "start": first, "end": last, "empty": True}
         if not self.old:
+            if layout := self.layout:
+                if (tag == "figure" and a.get("id") == layout.label and self.block
+                        and self.block["file"] == layout.figure_file
+                        and self.block["start"] <= layout.figure_line <= self.block["end"]):
+                    self.saw_figure = True
+                # A generated bibliography at the end sits outside all source wrappers.
+                if (self.saw_figure and not self.block and tag == "div" and a.get("id") == "refs"
+                        and "csl-bib-body" in classes):
+                    issue(self.report, "layout", layout.message, layout.file, layout.line)
             if "scrv-unresolved" in classes:
                 name = a.get("title", "")
                 self.warn("reference", f"Unresolved cross-reference {name}.", name.removeprefix("sec-"))

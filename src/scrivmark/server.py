@@ -1023,7 +1023,16 @@ def _routes(viewer: Viewer) -> Starlette:
 
     def projects_detect(request: Request, b: dict):
         _need_hub()
-        return JSONResponse(hub.detect_project(str(viewer.need_root())))
+        return JSONResponse({**hub.detect_project(str(viewer.need_root())), "layout_check": "/api/projects/layout"})
+
+    def projects_layout(request: Request, b: dict):
+        _need_hub()
+        root = viewer.need_root()
+        files, bib = b.get("files"), b.get("bibliography")
+        if not isinstance(files, list) or not isinstance(bib, list):
+            raise ScrivError("Choose manuscript and bibliography files in this repository.")
+        ms = config.load_text(root, config.manifest_text(files, bib, None))
+        return JSONResponse({"note": render.layout_note(ms)})
 
     def projects_init(request: Request, b: dict):
         _need_hub()
@@ -1307,6 +1316,7 @@ def _routes(viewer: Viewer) -> Starlette:
         Route("/api/projects/browse", guard(projects_browse)),
         Route("/api/projects/select", guard(projects_select, True), methods=["POST"]),
         Route("/api/projects/detect", guard(projects_detect, True), methods=["POST"]),
+        Route("/api/projects/layout", guard(projects_layout), methods=["POST"]),
         Route("/api/projects/init", guard(projects_init, True), methods=["POST"]),
         Route("/api/projects/tutorial", guard(projects_tutorial, True), methods=["POST"]),
         Route("/api/projects/forget", guard(projects_forget, True), methods=["POST"]),

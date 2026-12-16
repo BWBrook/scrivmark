@@ -186,13 +186,13 @@ def whoami(name: Annotated[Optional[str], typer.Option()] = None,
 @app.command()
 def doctor(as_json: Json = False):
     """Check tools, configuration and identity. Exits 1 if anything needed is
-    missing (✗); notes (·) are optional tools or a repository not yet set up."""
+    missing (✗). Notes (·) include optional tools and manuscript setup advice."""
     checks = []
 
     def check(name, ok, detail="", note=False):
         checks.append({"check": name, "ok": bool(ok), "detail": detail, "note": note and not ok})
 
-    from . import release
+    from . import release, render
 
     current_release, detail = release.status()
     check("scrivmark", current_release, detail, note=True)
@@ -226,6 +226,8 @@ def doctor(as_json: Json = False):
         check("scrivmark.toml", True, ", ".join(ms.files))
         for b in ms.bibliography:
             check(f"bibliography {b}", (root / b).exists())
+        if note := render.layout_note(ms):
+            check("manuscript layout", False, note, note=True)
         if any(latex.is_tex(f) for f in ms.files):
             problem = latex.reader_problem()
             check("pandoc ≥ 3.7 (LaTeX sources)", not problem, problem or "")

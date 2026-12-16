@@ -2144,6 +2144,9 @@ $("#f-notes").onchange = e => {
 
 function updateCoverage(view) {
   const sources = view.coverage?.sources || [], issues = view.coverage?.issues || [];
+  // Put the explanation ahead of the generic empty-block warning for the placeholder.
+  const layout = issues.find(i => i.kind === "layout");
+  const ordered = layout ? [layout, ...issues.filter(i => i !== layout)] : issues;
   const extras = (view.warnings || []).filter(w => !issues.some(i => w.includes(i.message)));
   const count = issues.length + extras.length;
   const toggle = $("#outlinebtn");
@@ -2163,7 +2166,7 @@ function updateCoverage(view) {
   $("#coverage").replaceChildren(
     el("details", { open: count ? "" : null },
       el("summary", {}, `Source coverage · ${sources.length} files · ${count} warning${count === 1 ? "" : "s"}`),
-      ...issues.map(i => el("button", { class: "attention", onclick: () => jumpTo(i.file, i.line, i.excerpt) },
+      ...ordered.map(i => el("button", { class: "attention", onclick: () => jumpTo(i.file, i.line, i.excerpt) },
         `${i.file}:${i.line} · ${i.message}`)),
       ...extras.map(w => el("p", { class: "muted small" }, w)),
       ...sources.map(f => el("button", { onclick: () => jumpTo(f.file, 1) },
@@ -2293,6 +2296,8 @@ function renderRoundBox(info) {
     el("div", { class: "dlg-row" },
       el("span", { class: `badge ${mode}` }, MODE[mode] || mode),
       el("span", {}, curSummary)),
+    ...(S.st?.coverage?.issues || []).filter(i => i.kind === "layout").map(i =>
+      el("div", { class: "dlg-warn" }, `${i.file}:${i.line} · ${i.message}`)),
     info.dirty_count
       ? el("div", { class: "dlg-warn" }, `${info.dirty_count} uncommitted file${info.dirty_count === 1 ? "" : "s"} in working tree: ${info.dirty.join(", ")}.`)
       : null,
@@ -3149,12 +3154,26 @@ async function renderHubSetup(project) {
   const checks = (rel, selected) => {
     const cb = el("input", { type: "checkbox" });
     cb.checked = selected.has(rel);
-    cb.onchange = () => { cb.checked ? selected.add(rel) : selected.delete(rel); };
+    cb.onchange = () => { cb.checked ? selected.add(rel) : selected.delete(rel); checkLayout(); };
     return el("label", {}, cb, rel);
   };
   const bibs = new Set(info.bibliography || []);
   const bibChoices = [...new Set([...bibs, ...(info.bib_candidates || [])])];
   const order = el("div", { class: "setup-files" });
+  const layout = el("div", { role: "status" });
+  const chosenFiles = () => allFiles.filter(f => picked.has(f));
+  let preview = 0;
+  async function checkLayout() {
+    const current = ++preview, files = chosenFiles();
+    layout.replaceChildren();
+    if (!info.layout_check || files.length < 2) return;
+    try {
+      const { note } = await api(info.layout_check, { files, bibliography: [...bibs] }, "Checking reading order…");
+      if (current === preview && note) layout.append(el("p", { class: "dlg-warn" }, note));
+    } catch (e) {
+      if (current === preview) layout.append(el("p", { class: "muted small" }, `Could not check layout. ${e.message}`));
+    }
+  }
   function arrange() {
     order.replaceChildren(...allFiles.map((rel, i) => {
       const move = (delta, label) => el("button", { "aria-label": `Move ${rel} ${label}`,
@@ -3165,6 +3184,7 @@ async function renderHubSetup(project) {
         } }, delta < 0 ? "↑" : "↓");
       return el("div", { class: "source-row" }, checks(rel, picked), move(-1, "up"), move(1, "down"));
     }));
+    checkLayout();
   }
   arrange();
   host.replaceChildren(
@@ -3181,9 +3201,10 @@ async function renderHubSetup(project) {
       el("h3", {}, "Bibliography"),
       bibChoices.length ? el("div", { class: "setup-files" }, ...bibChoices.map(rel => checks(rel, bibs)))
         : el("p", { class: "muted small" }, "No bibliography detected."),
+      layout,
       el("div", { class: "dlg-acts" },
         el("button", { class: "primary", onclick: async ev => {
-          const chosen = allFiles.filter(f => picked.has(f));
+          const chosen = chosenFiles();
           if (!chosen.length) { notice("Select at least one manuscript file.", 5000); return; }
           const btn = ev.currentTarget, old = btn.textContent;
           btn.disabled = true; btn.textContent = "Setting up…";

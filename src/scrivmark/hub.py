@@ -441,7 +441,10 @@ def detect_project(path_str: str) -> dict:
         rel = path.relative_to(repo).as_posix()
         if path.suffix.lower() in PROSE_EXTS:
             candidates.append(rel)
-        if path.suffix.lower() in (".bib", ".bibtex", ".biblatex"):
+        # Offer conventional CSL filenames without selecting arbitrary YAML or JSON as a bibliography.
+        if (path.suffix.lower() in (".bib", ".bibtex", ".biblatex") or
+                (path.suffix.lower() in (".yaml", ".yml", ".json")
+                 and path.stem.lower() in ("refs", "references", "bibliography"))):
             bibs.append(rel)
     return {**found, "path": str(repo), "name": repo.name, "candidates": sorted(candidates),
             "bib_candidates": sorted(bibs), "manifest_rev": revision(repo, [config.CONFIG])}
